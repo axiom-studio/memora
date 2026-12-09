@@ -305,3 +305,58 @@ func TestGraphQuery_BooleanTopKAndBadExpressions(t *testing.T) {
 		}
 	}
 }
+
+// A boolean query must see a memory's whole content, not recall's default
+// 64 KiB excerpt: on a prefix, a term past the cut is missed and a NOT on
+// it wrongly passes (#5707 QA). "big" puts its words past 64 KiB; "huge"
+// past recall's 1 MiB content maximum, so it is checked on a reload.
+func TestGraphQuery_BooleanSeesTheWholeMemory(t *testing.T) {
+	ds, svc := realDataSource(t)
+	ctx := context.Background()
+	ws := &types.Workspace{Name: "boolean-big"}
+	if err := svc.Metadata.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	filler := strings.Repeat("memora filler text line\n", 3000) // ~72 KiB
+	names := map[string]string{}
+	for name, content := range map[string]string{
+		"big":   filler + "the agentregistry is asymmetrical\n",
+		"huge":  strings.Repeat(filler, 16) + "the agentregistry is asymmetrical\n", // ~1.15 MiB
+		"small": "memora agentregistry note",
+	} {
+		m, err := ds.ImprintMemory(ctx, ws.ID, api.ImprintRequest{Content: content})
+		if err != nil {
+			t.Fatalf("ImprintMemory %s: %v", name, err)
+		}
+		names[m.ID] = name
+	}
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+
+	for _, tc := range []struct {
+		q, match string
+		want     []string
+	}{
+		{"agentregistry", "all", []string{"big", "huge", "small"}},
+		{`"agentregistry is asymmetrical"`, "any", []string{"big", "huge"}},
+		{"memora AND agentregistry", "any", []string{"big", "huge", "small"}},
+		{"memora NOT asymmetrical", "any", []string{"small"}},
+		{"memora -asymmetrical", "any", []string{"small"}},
+	} {
+		code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {tc.q}, "mode": {"keyword"}, "match": {tc.match}, "k": {"50"}})
+		if code != 200 {
+			t.Fatalf("%q: status %d: %v", tc.q, code, out)
+		}
+		got := map[string]bool{}
+		for _, x := range out["hits"].([]any) {
+			got[names[x.(map[string]any)["memory_id"].(string)]] = true
+		}
+		want := map[string]bool{}
+		for _, n := range tc.want {
+			want[n] = true
+		}
+		if !reflect.DeepEqual(got, want) || out["unevaluated"] != float64(0) {
+			t.Errorf("%q (match=%s) = %v (unevaluated %v), want %v", tc.q, tc.match, got, out["unevaluated"], tc.want)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -157,7 +158,7 @@ func (h *Handler) handleGraphQuery(w http.ResponseWriter, r *http.Request) {
 		// full content satisfies the expression.
 		resp, err = h.data.RecallFull(r.Context(), wsID, api.RecallRequest{
 			Query: strings.Join(bq.searchTerms(), " "), Mode: api.RecallMode(mode),
-			K: graphBoolCandidates, IncludeContent: true,
+			K: graphBoolCandidates, IncludeContent: true, MaxContentBytes: graphBoolContentBytes,
 		})
 	}
 	if err != nil {
@@ -166,29 +167,56 @@ func (h *Handler) handleGraphQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Recall already collapses to the best cell per memory, best first.
-	results := resp.Results
+	results, unevaluated := resp.Results, 0
 	if bq != nil {
-		results = results[:0:0]
-		for _, hit := range resp.Results {
-			if len(results) == k {
-				break
-			}
-			if bq.matches(hit.Content) {
-				results = append(results, hit)
-			}
-		}
+		results, unevaluated = h.filterBoolHits(r.Context(), wsID, bq, resp.Results, k)
 	}
 	hits := make([]graphQueryHit, len(results))
 	for i, hit := range results {
 		hits[i] = graphQueryHit{MemoryID: hit.MemoryID, Rank: i + 1, Score: hit.Score,
 			Strength: scoreStrength(hit.Score, results[0].Score, results[len(results)-1].Score), Text: hit.Text}
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"mode": mode, "boolean": bq != nil, "hits": hits, "degraded": resp.Degraded})
+	_ = json.NewEncoder(w).Encode(map[string]any{"mode": mode, "boolean": bq != nil, "hits": hits,
+		"unevaluated": unevaluated, "degraded": resp.Degraded})
+}
+
+// filterBoolHits keeps, in recall order, up to k hits whose whole content
+// satisfies bq. The expression must see all of a memory: on a prefix a
+// positive term can be missed and a NOT term wrongly pass. A hit whose
+// recalled content was cut (over graphBoolContentBytes, or past the
+// response budget) is evaluated on the memory's full content instead;
+// one that cannot be loaded is skipped and counted, never guessed.
+// O(hits · content).
+func (h *Handler) filterBoolHits(ctx context.Context, wsID string, bq *boolQuery, hits []api.RecallHit, k int) ([]api.RecallHit, int) {
+	var out []api.RecallHit
+	unevaluated := 0
+	for _, hit := range hits {
+		if len(out) == k {
+			break
+		}
+		content := hit.Content
+		if hit.ContentTruncated {
+			m, err := h.data.GetMemory(ctx, wsID, hit.MemoryID)
+			if err != nil {
+				unevaluated++
+				continue
+			}
+			content = m.Content
+		}
+		if bq.matches(content) {
+			out = append(out, hit)
+		}
+	}
+	return out, unevaluated
 }
 
 // graphBoolCandidates is how many memories a boolean graph query recalls
 // before filtering: recall's maximum K, so the filter has the widest pool.
 const graphBoolCandidates = 100
+
+// graphBoolContentBytes asks recall for each candidate's content up to its
+// hard maximum (1 MiB), so most memories are evaluated without a reload.
+const graphBoolContentBytes = 1 << 20
 
 // scoreStrength places score on a 0..1 scale between the query's weakest
 // and best scores, for the graph's colour coding. Raw scores are not
@@ -516,7 +544,7 @@ function runQuery() {
     if (d.error) { setStats('Query: ' + d.error, true); return; }
     var hits = {};
     d.hits.forEach(function(h) { hits[h.memory_id] = h; });
-    query = { text: text, mode: d.mode, hits: hits, list: d.hits, degraded: d.degraded || [] };
+    query = { text: text, mode: d.mode, hits: hits, list: d.hits, degraded: d.degraded || [], unevaluated: d.unevaluated || 0 };
     if (document.getElementById('gq-expand').checked) renderExpanded();
     else { draw(); setQueryStats(); }
     if (view) { view.pinned = false; view.selected = null; }
@@ -576,6 +604,7 @@ function setQueryStats() {
   var msg = 'Query “' + query.text + '” (' + query.mode + '): ' + query.list.length + ' memories pulled in, ' +
     inView + ' in this view';
   if (query.degraded.length) msg += ' · degraded: ' + query.degraded.join(', ');
+  if (query.unevaluated) msg += ' · ' + query.unevaluated + ' could not be checked against the expression and were left out';
   setStats(msg);
   showScale();
 }
