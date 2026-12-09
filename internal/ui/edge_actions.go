@@ -1,10 +1,13 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strings"
+
+	"github.com/axiom-studio/memora/pkg/types"
 )
 
 var edgeTypes = []string{
@@ -85,7 +88,7 @@ func (h *Handler) handleEdgeLink(w http.ResponseWriter, r *http.Request) {
 
 	edgeID, err := h.data.LinkEdge(r.Context(), wsID, sourceMemID, targetMemID, edgeType)
 	if err != nil {
-		h.writeFormError(w, err.Error())
+		h.writeFormError(w, linkEdgeError(err, sourceMemID, targetMemID, edgeType))
 		return
 	}
 
@@ -96,6 +99,23 @@ func (h *Handler) handleEdgeLink(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `<tr><td><strong>Source</strong></td><td class="mono">%s</td></tr>`, template.HTMLEscapeString(sourceMemID))
 	fmt.Fprintf(w, `<tr><td><strong>Target</strong></td><td class="mono">%s</td></tr>`, template.HTMLEscapeString(targetMemID))
 	fmt.Fprint(w, `</table></div>`)
+}
+
+// linkEdgeError turns the graph store's sentinels into a console message
+// that says what went wrong and what to do. The bare "memora: already
+// exists" read as if the memory existed, and a peer's memory ID gave only
+// "not found".
+func linkEdgeError(err error, src, dst, edgeType string) string {
+	switch {
+	case errors.Is(err, types.ErrAlreadyExists):
+		return fmt.Sprintf("A %s edge from %s to %s already exists. Choose another edge type, or unlink the existing edge first.", edgeType, src, dst)
+	case errors.Is(err, types.ErrNotFound):
+		// The store wraps it as "...: source|target memory <id>".
+		detail := strings.TrimPrefix(err.Error(), types.ErrNotFound.Error()+": ")
+		return fmt.Sprintf("Not found in this workspace on this node: %s. Edges connect memories in the same workspace on one node; a memory held by a federated peer cannot be linked.", detail)
+	default:
+		return err.Error()
+	}
 }
 
 func (h *Handler) partialEdgeUnlinkForm(w http.ResponseWriter, r *http.Request) {
