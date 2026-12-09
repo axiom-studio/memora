@@ -26,6 +26,8 @@ case "${1:-}" in
 esac
 
 cd "$(dirname "$0")"
+# .env and .env.tmp hold secrets: create them owner-only from the start.
+umask 077
 command -v docker >/dev/null || { echo "up.sh: docker is required" >&2; exit 1; }
 command -v curl >/dev/null || { echo "up.sh: curl is required" >&2; exit 1; }
 
@@ -63,6 +65,15 @@ node_id() { echo "1d0e5a01-6c1b-4a7e-9f20-00000000000$1"; }
 port() { echo "777$1"; }
 var() { eval "echo \"\${$1}\""; }
 
+# post_peer PORT API_KEY BODY: upsert a peer on the node at PORT. The key and
+# body reach curl as a config on stdin (printf is a shell builtin), so no
+# secret appears in any process's argv.
+post_peer() {
+    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\ndata-binary = "%s"\n' \
+        "$2" "${3//\"/\\\"}" |
+        curl -fsS -o /dev/null -X POST --config - "http://127.0.0.1:$1/v1/federation/peers"
+}
+
 # Node i calls peer j presenting its own federation key, and accepts j's
 # calls by holding j's federation key (stored as a hash).
 for i in 1 2 3; do
@@ -70,9 +81,7 @@ for i in 1 2 3; do
         [[ $i == "$j" ]] && continue
         body=$(printf '{"node_id":"%s","name":"node%s","url":"http://memora-node%s:7777","api_key":"%s","inbound_key":"%s"}' \
             "$(node_id "$j")" "$j" "$j" "$(var "MEMORA_NODE${i}_FEDERATION_KEY")" "$(var "MEMORA_NODE${j}_FEDERATION_KEY")")
-        curl -fsS -o /dev/null -X POST "http://127.0.0.1:$(port "$i")/v1/federation/peers" \
-            -H "Authorization: Bearer $(var "MEMORA_NODE${i}_API_KEY")" \
-            -H "Content-Type: application/json" -d "$body" ||
+        post_peer "$(port "$i")" "$(var "MEMORA_NODE${i}_API_KEY")" "$body" ||
             { echo "up.sh: registering node$j as a peer of node$i failed" >&2; exit 1; }
     done
 done
@@ -93,8 +102,10 @@ Each console's Federation page lists that node's peers.
 Try a federated search: add a memory on node1's console, then ask node2,
 which also searches node1 and node3:
   set -a; . deploy/federation/.env; set +a
-  curl -s http://127.0.0.1:7772/v1/search -H "Authorization: Bearer \$MEMORA_NODE2_API_KEY" \\
-    -H 'Content-Type: application/json' -d '{"query":"<words from it>","mode":"keyword","federated":true}'
+  printf 'header = "Authorization: Bearer %s"\\n' "\$MEMORA_NODE2_API_KEY" |
+    curl -s --config - http://127.0.0.1:7772/v1/search -H 'Content-Type: application/json' \\
+    -d '{"query":"<words from it>","mode":"keyword","federated":true}'
+(The key goes to curl on stdin, so it never shows in ps or your shell history.)
 
 Stop:  docker compose -f deploy/federation/docker-compose.yml down   (add -v to wipe data)
 EOF
