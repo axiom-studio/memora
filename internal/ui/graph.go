@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/axiom-studio/memora/pkg/types/api"
 )
 
 func (h *Handler) handleGraphData(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +104,9 @@ type graphQueryHit struct {
 	MemoryID string  `json:"memory_id"`
 	Rank     int     `json:"rank"`
 	Score    float64 `json:"score"`
+	// Strength places Score between the query's weakest (0) and best (1)
+	// hits; the graph maps it onto its colour scale.
+	Strength float64 `json:"strength"`
 	Text     string  `json:"text"`
 }
 
@@ -136,19 +142,64 @@ func (h *Handler) handleGraphQuery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"mode must be keyword, vector or hybrid"}`, http.StatusBadRequest)
 		return
 	}
+	bq, err := parseBoolQuery(query, r.URL.Query().Get("match") == "all")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
 
-	resp, err := h.data.Recall(r.Context(), wsID, query, mode, k)
+	var resp *api.RecallResponse
+	if bq == nil {
+		resp, err = h.data.Recall(r.Context(), wsID, query, mode, k)
+	} else {
+		// Recall the positive terms widely, then keep the memories whose
+		// full content satisfies the expression.
+		resp, err = h.data.RecallFull(r.Context(), wsID, api.RecallRequest{
+			Query: strings.Join(bq.searchTerms(), " "), Mode: api.RecallMode(mode),
+			K: graphBoolCandidates, IncludeContent: true,
+		})
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "query failed: " + err.Error()})
 		return
 	}
 	// Recall already collapses to the best cell per memory, best first.
-	hits := make([]graphQueryHit, len(resp.Results))
-	for i, hit := range resp.Results {
-		hits[i] = graphQueryHit{MemoryID: hit.MemoryID, Rank: i + 1, Score: hit.Score, Text: hit.Text}
+	results := resp.Results
+	if bq != nil {
+		results = results[:0:0]
+		for _, hit := range resp.Results {
+			if len(results) == k {
+				break
+			}
+			if bq.matches(hit.Content) {
+				results = append(results, hit)
+			}
+		}
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"mode": mode, "hits": hits, "degraded": resp.Degraded})
+	hits := make([]graphQueryHit, len(results))
+	for i, hit := range results {
+		hits[i] = graphQueryHit{MemoryID: hit.MemoryID, Rank: i + 1, Score: hit.Score,
+			Strength: scoreStrength(hit.Score, results[0].Score, results[len(results)-1].Score), Text: hit.Text}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"mode": mode, "boolean": bq != nil, "hits": hits, "degraded": resp.Degraded})
+}
+
+// graphBoolCandidates is how many memories a boolean graph query recalls
+// before filtering: recall's maximum K, so the filter has the widest pool.
+const graphBoolCandidates = 100
+
+// scoreStrength places score on a 0..1 scale between the query's weakest
+// and best scores, for the graph's colour coding. Raw scores are not
+// comparable across modes, and within one they can bunch together (hybrid
+// fusion scores of 0.0164 down to 0.0156) or trail off to near zero (BM25),
+// so only a hit's position between the extremes says which matched best.
+func scoreStrength(score, best, worst float64) float64 {
+	if best <= worst {
+		return 1
+	}
+	return math.Max(0, math.Min(1, (score-worst)/(best-worst)))
 }
 
 func (h *Handler) handleGraphStats(w http.ResponseWriter, r *http.Request) {
@@ -210,6 +261,8 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 .gx-legend{position:absolute;top:0.5rem;left:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;max-width:calc(100%% - 9rem);z-index:2}
 .gx-legend button{display:inline-flex;align-items:center;gap:0.3rem;font-size:0.75rem;padding:0.15rem 0.45rem;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);color:var(--text);cursor:pointer}
 .gx-legend button.off{opacity:0.35;text-decoration:line-through}
+.gx-scale{position:absolute;bottom:0.5rem;left:0.5rem;z-index:2;display:flex;align-items:center;gap:0.4rem;font-size:0.75rem;padding:0.2rem 0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-card)}
+.gx-scale i{display:inline-block;width:6rem;height:0.6rem;border-radius:3px}
 .gx-tools{position:absolute;top:0.5rem;right:0.5rem;display:flex;gap:0.35rem;z-index:2}
 .gx-tools button,.gx-tools label{font-size:0.75rem;padding:0.15rem 0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;gap:0.3rem}
 </style>
@@ -217,9 +270,11 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 <h3 class="card-title">Context Graph</h3>
 <form class="gx-bar" id="graph-query" onsubmit="runQuery();return false" style="padding:0.6rem;border:1px solid var(--border);border-radius:8px">
   <label style="flex:1 1 18rem">Which memories does a query pull in?
-    <input type="search" id="gq-text" placeholder="keywords, e.g. peer key federation secret" style="width:100%%" maxlength="500">
+    <input type="search" id="gq-text" placeholder="keywords, or e.g. peer AND (key OR secret) NOT &quot;test data&quot;" style="width:100%%" maxlength="500"
+      title="AND, OR, NOT (upper case), -word, &quot;exact phrase&quot; and parentheses; adjacent terms must all match. Terms match whole words in a memory&rsquo;s content.">
   </label>
   <label>Mode <select id="gq-mode"><option value="hybrid">hybrid</option><option value="keyword">keyword</option><option value="vector">vector</option></select></label>
+  <label title="Plain keywords: rank memories matching any of them, or keep only memories containing all of them. Queries with AND / OR / NOT, quotes or parentheses are always evaluated as boolean expressions.">Match <select id="gq-match"><option value="any">any word (ranked)</option><option value="all">all words</option></select></label>
   <label>Top <input type="number" id="gq-k" value="10" min="1" max="50" style="width:64px"></label>
   <label class="gx-check" title="Show only the matches and the memories directly linked to them"><input type="checkbox" id="gq-expand"> Matches + neighbours only</label>
   <button class="btn btn-primary" type="submit">Find</button>
@@ -259,6 +314,7 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 <div class="gx-main">
   <div id="graph-container">
     <div id="graph-legend" class="gx-legend"></div>
+    <div id="graph-scale" class="gx-scale" hidden></div>
     <div class="gx-tools">
       <label title="Show every memory name, even where names overlap"><input type="checkbox" id="graph-labels"> All names</label>
       <button type="button" onclick="fitGraph()" title="Fit the graph to the view">Fit</button>
@@ -293,8 +349,10 @@ var EDGE_COLORS = {
 };
 var NODE_COLORS = { seed: '#f59e0b', layer_1: '#6366f1', layer_2: '#8b5cf6', layer_3: '#a855f7' };
 var graphIndex = null;   // whole-workspace view: names, degree, default seed
-var query = null;        // last graph query: {text, mode, hits: {id: hit}, list: [hit]}
-var QUERY_COLOR = '#22c55e';
+var query = null;        // last graph query: {text, mode, hits: {id: hit}, list: [hit]}; hit.strength is 0..1
+// Query hits are coloured by strength (where the score sits between the
+// query's weakest and best): blue for the weakest through green to lime.
+var SCALE_STOPS = [[0x3b, 0x82, 0xf6], [0x22, 0xc5, 0x5e], [0xa3, 0xe6, 0x35]];
 var hiddenTypes = {};
 var view = null;         // what is on the canvas now
 var currentTab = 'overview';
@@ -452,7 +510,7 @@ function runQuery() {
   if (!text) { clearQuery(); return; }
   var mode = document.getElementById('gq-mode').value;
   var url = '/ui/api/graph/query?ws=' + encodeURIComponent(wsID) + '&q=' + encodeURIComponent(text) +
-    '&mode=' + mode + '&k=' + (document.getElementById('gq-k').value || 10);
+    '&mode=' + mode + '&match=' + document.getElementById('gq-match').value + '&k=' + (document.getElementById('gq-k').value || 10);
   setStats('Running query…');
   fetch(url).then(function(r) { return r.json(); }).then(function(d) {
     if (d.error) { setStats('Query: ' + d.error, true); return; }
@@ -469,6 +527,7 @@ function runQuery() {
 function clearQuery() {
   var wasExpanded = query && document.getElementById('gq-expand').checked;
   query = null;
+  showScale();
   document.getElementById('gq-text').value = '';
   if (wasExpanded) runCurrentTab();
   else { draw(); showDetail(view ? view.selected : null); setStats(lastStats); }
@@ -491,8 +550,26 @@ function renderExpanded() {
   setQueryStats();
 }
 
-// fmtScore keeps tiny keyword (BM25) scores readable instead of 0.000.
-function fmtScore(s) { return Math.abs(s) >= 0.01 || s === 0 ? s.toFixed(3) : s.toPrecision(3); }
+// scoreColor maps a hit's strength (0..1) onto the query colour scale.
+function scoreColor(strength) {
+  var t = Math.max(0, Math.min(1, strength)) * (SCALE_STOPS.length - 1);
+  var i = Math.min(Math.floor(t), SCALE_STOPS.length - 2), f = t - i, a = SCALE_STOPS[i], b = SCALE_STOPS[i + 1];
+  return 'rgb(' + a.map(function(c, j) { return Math.round(c + (b[j] - c) * f); }).join(',') + ')';
+}
+
+// showScale explains the colours: the weakest and best scores of the query.
+function showScale() {
+  var el = document.getElementById('graph-scale');
+  if (!query || !query.list.length) { el.hidden = true; return; }
+  var last = query.list[query.list.length - 1];
+  el.innerHTML = '<span>weaker ' + fmtScore(last.score) + '</span><i></i><span>' + fmtScore(query.list[0].score) + ' best</span>';
+  el.querySelector('i').style.background = 'linear-gradient(to right,' + [0, 0.5, 1].map(scoreColor).join(',') + ')';
+  el.hidden = false;
+}
+
+// fmtScore shows three significant digits below 1, so tiny keyword (BM25)
+// scores and bunched hybrid ones (0.0164 vs 0.0161) stay distinguishable.
+function fmtScore(s) { return Math.abs(s) >= 1 ? s.toFixed(2) : s === 0 ? '0' : s.toPrecision(3); }
 
 function setQueryStats() {
   var inView = query.list.filter(function(h) { return view && view.byId[h.memory_id]; }).length;
@@ -500,6 +577,7 @@ function setQueryStats() {
     inView + ' in this view';
   if (query.degraded.length) msg += ' · degraded: ' + query.degraded.join(', ');
   setStats(msg);
+  showScale();
 }
 
 // showQueryResults lists the hits best first; clicking one focuses it, or
@@ -514,7 +592,7 @@ function showQueryResults(panel) {
   html += '<ul>';
   query.list.forEach(function(h) {
     var here = view && view.byId[h.memory_id];
-    html += '<li data-hit="' + escapeHtml(h.memory_id) + '"><span class="gx-rank">' + h.rank + '</span><div><span class="gx-link">' +
+    html += '<li data-hit="' + escapeHtml(h.memory_id) + '"><span class="gx-rank" style="background:' + scoreColor(h.strength) + '">' + h.rank + '</span><div><span class="gx-link">' +
       escapeHtml(nameOf(h.memory_id)) + '</span><small>score ' + fmtScore(h.score) + (here ? '' : ' · not in this view') +
       '</small><small>' + escapeHtml((h.text || '').slice(0, 140)) + '</small></div></li>';
   });
@@ -689,16 +767,16 @@ function draw() {
     var dim = focus ? !focus[n.id] : hits ? !hit : false;
     ctx.globalAlpha = dim ? 0.2 : 1;
     ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2 * Math.PI);
-    ctx.fillStyle = nodeColor(n.type); ctx.fill();
+    ctx.fillStyle = hit ? scoreColor(hit.strength) : nodeColor(n.type); ctx.fill();
     var mark = n.id === view.selected || n.id === view.hover;
     ctx.lineWidth = mark || hit ? 3 : 1.5;
-    ctx.strokeStyle = mark ? '#f59e0b' : hit ? QUERY_COLOR : 'rgba(255,255,255,0.85)';
+    ctx.strokeStyle = mark ? '#f59e0b' : hit ? '#ffffff' : 'rgba(255,255,255,0.85)';
     ctx.stroke();
     if (hit) {
       // Rank badge: where this memory placed in the query's results.
       var bx = p.x + r * 0.75, by = p.y - r * 0.75;
       ctx.beginPath(); ctx.arc(bx, by, 8, 0, 2 * Math.PI);
-      ctx.fillStyle = QUERY_COLOR; ctx.fill();
+      ctx.fillStyle = scoreColor(hit.strength); ctx.fill();
       ctx.fillStyle = '#052e16'; ctx.font = 'bold 10px ' + sans;
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(hit.rank), bx, by + 0.5);
@@ -844,7 +922,7 @@ function showDetail(id) {
   var links = view.edges.filter(function(e) { return e.source === id || e.target === id; });
   var html = (query ? '<a href="#" data-back="1" style="font-size:0.8rem">← Query results</a>' : '') +
     '<h4>' + escapeHtml(view.byId[id].label) + '</h4>' +
-    (query && query.hits[id] ? '<div style="color:' + QUERY_COLOR + ';font-size:0.8rem">Query hit #' + query.hits[id].rank +
+    (query && query.hits[id] ? '<div style="color:' + scoreColor(query.hits[id].strength) + ';font-size:0.8rem">Query hit #' + query.hits[id].rank +
       ' · score ' + fmtScore(query.hits[id].score) + '</div>' : '') +
     '<div class="text-muted" style="font-family:var(--mono);font-size:0.75rem;word-break:break-all">' + escapeHtml(id) + '</div>' +
     '<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin:0.6rem 0">' +
@@ -883,7 +961,7 @@ function renderA11y() {
   document.getElementById(t).addEventListener('change', runCurrentTab);
 });
 document.getElementById('graph-labels').addEventListener('change', draw);
-['gq-mode', 'gq-k'].forEach(function(id) {
+['gq-mode', 'gq-match', 'gq-k'].forEach(function(id) {
   document.getElementById(id).addEventListener('change', function() { if (query) runQuery(); });
 });
 document.getElementById('gq-expand').addEventListener('change', function() {
