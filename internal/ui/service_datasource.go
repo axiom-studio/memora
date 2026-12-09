@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/axiom-studio/memora/pkg/adapter"
@@ -397,53 +398,10 @@ func (s *ServiceDataSource) GraphData(ctx context.Context, wsID string, seedMemI
 		depth = 2
 	}
 
-	nodeCount, edgeCountByType, _ := s.Graph.Stats(ctx, wsID)
-
 	if seedMemID != "" {
-		result, err := s.Graph.Traverse(ctx, wsID, seedMemID, adapter.TraverseOpts{
-			Depth:     depth,
-			Direction: "both",
-			MaxEdges:  500,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("traverse: %w", err)
-		}
-
-		nodeSet := map[string]bool{result.Seed.MemoryID: true}
-		var nodes []GraphNode
-		nodes = append(nodes, GraphNode{
-			ID:    result.Seed.MemoryID,
-			Label: truncateStr(result.Seed.MemoryID, 16),
-			Type:  "seed",
-		})
-
-		var edges []GraphEdge
-		for _, layer := range result.Layers {
-			for _, hit := range layer {
-				if !nodeSet[hit.Memory.MemoryID] {
-					nodeSet[hit.Memory.MemoryID] = true
-					nodes = append(nodes, GraphNode{
-						ID:    hit.Memory.MemoryID,
-						Label: truncateStr(hit.Memory.MemoryID, 16),
-						Type:  "neighbor",
-					})
-				}
-				edges = append(edges, GraphEdge{
-					ID:     hit.ViaEdgeID,
-					Source: result.Seed.MemoryID,
-					Target: hit.Memory.MemoryID,
-					Label:  hit.ViaEdgeType,
-				})
-			}
-		}
-
-		return &GraphData{
-			Nodes:           nodes,
-			Edges:           edges,
-			NodeCount:       nodeCount,
-			EdgeCountByType: edgeCountByType,
-		}, nil
+		return s.GraphTraverse(ctx, wsID, seedMemID, "both", nil, depth)
 	}
+	nodeCount, edgeCountByType, _ := s.Graph.Stats(ctx, wsID)
 
 	mems, _, err := s.Metadata.ListMemories(ctx, wsID, "", "", 200)
 	if err != nil {
@@ -457,9 +415,8 @@ func (s *ServiceDataSource) GraphData(ctx context.Context, wsID string, seedMemI
 	for _, m := range mems {
 		nodeSet[m.ID] = true
 		nodes = append(nodes, GraphNode{
-			ID:    m.ID,
-			Label: truncateStr(m.ID, 16),
-			Type:  "memory",
+			ID:   m.ID,
+			Type: "memory",
 		})
 	}
 
@@ -472,17 +429,15 @@ func (s *ServiceDataSource) GraphData(ctx context.Context, wsID string, seedMemI
 			if !nodeSet[e.TargetMemoryID] {
 				nodeSet[e.TargetMemoryID] = true
 				nodes = append(nodes, GraphNode{
-					ID:    e.TargetMemoryID,
-					Label: truncateStr(e.TargetMemoryID, 16),
-					Type:  "memory",
+					ID:   e.TargetMemoryID,
+					Type: "memory",
 				})
 			}
 			if !nodeSet[e.SourceMemoryID] {
 				nodeSet[e.SourceMemoryID] = true
 				nodes = append(nodes, GraphNode{
-					ID:    e.SourceMemoryID,
-					Label: truncateStr(e.SourceMemoryID, 16),
-					Type:  "memory",
+					ID:   e.SourceMemoryID,
+					Type: "memory",
 				})
 			}
 			edges = append(edges, GraphEdge{
@@ -503,6 +458,7 @@ func (s *ServiceDataSource) GraphData(ctx context.Context, wsID string, seedMemI
 		}
 	}
 
+	s.labelNodes(ctx, nodes)
 	return &GraphData{
 		Nodes:           nodes,
 		Edges:           deduped,
@@ -532,11 +488,11 @@ func (s *ServiceDataSource) GraphNeighbors(ctx context.Context, wsID, memoryID, 
 	}
 
 	nodeSet := map[string]bool{memoryID: true}
-	nodes := []GraphNode{{ID: memoryID, Label: truncateStr(memoryID, 16), Type: "seed"}}
+	nodes := []GraphNode{{ID: memoryID, Type: "seed"}}
 	for _, h := range headers {
 		if !nodeSet[h.MemoryID] {
 			nodeSet[h.MemoryID] = true
-			nodes = append(nodes, GraphNode{ID: h.MemoryID, Label: truncateStr(h.MemoryID, 16), Type: "neighbor"})
+			nodes = append(nodes, GraphNode{ID: h.MemoryID, Type: "neighbor"})
 		}
 	}
 
@@ -544,11 +500,11 @@ func (s *ServiceDataSource) GraphNeighbors(ctx context.Context, wsID, memoryID, 
 	for _, e := range edges {
 		if !nodeSet[e.SourceMemoryID] {
 			nodeSet[e.SourceMemoryID] = true
-			nodes = append(nodes, GraphNode{ID: e.SourceMemoryID, Label: truncateStr(e.SourceMemoryID, 16), Type: "neighbor"})
+			nodes = append(nodes, GraphNode{ID: e.SourceMemoryID, Type: "neighbor"})
 		}
 		if !nodeSet[e.TargetMemoryID] {
 			nodeSet[e.TargetMemoryID] = true
-			nodes = append(nodes, GraphNode{ID: e.TargetMemoryID, Label: truncateStr(e.TargetMemoryID, 16), Type: "neighbor"})
+			nodes = append(nodes, GraphNode{ID: e.TargetMemoryID, Type: "neighbor"})
 		}
 		graphEdges = append(graphEdges, GraphEdge{
 			ID:     e.EdgeID,
@@ -558,6 +514,7 @@ func (s *ServiceDataSource) GraphNeighbors(ctx context.Context, wsID, memoryID, 
 		})
 	}
 
+	s.labelNodes(ctx, nodes)
 	nodeCount, edgeCountByType, _ := s.Graph.Stats(ctx, wsID)
 	return &GraphData{
 		Nodes:           nodes,
@@ -578,18 +535,23 @@ func (s *ServiceDataSource) GraphTraverse(ctx context.Context, wsID, seedMemID, 
 		direction = "both"
 	}
 
-	result, err := s.Graph.Traverse(ctx, wsID, seedMemID, adapter.TraverseOpts{
+	opts := adapter.TraverseOpts{
 		Depth:     depth,
 		Direction: api.GraphDirection(direction),
 		EdgeTypes: edgeTypes,
 		MaxEdges:  500,
-	})
+	}
+	result, err := s.Graph.Traverse(ctx, wsID, seedMemID, opts)
 	if err != nil {
 		return nil, fmt.Errorf("traverse: %w", err)
 	}
+	via, err := s.traverseEdges(ctx, wsID, result, opts)
+	if err != nil {
+		return nil, fmt.Errorf("traverse edges: %w", err)
+	}
 
 	nodeSet := map[string]bool{result.Seed.MemoryID: true}
-	nodes := []GraphNode{{ID: result.Seed.MemoryID, Label: truncateStr(result.Seed.MemoryID, 16), Type: "seed"}}
+	nodes := []GraphNode{{ID: result.Seed.MemoryID, Type: "seed"}}
 	var edges []GraphEdge
 
 	for layerIdx, layer := range result.Layers {
@@ -597,17 +559,17 @@ func (s *ServiceDataSource) GraphTraverse(ctx context.Context, wsID, seedMemID, 
 		for _, hit := range layer {
 			if !nodeSet[hit.Memory.MemoryID] {
 				nodeSet[hit.Memory.MemoryID] = true
-				nodes = append(nodes, GraphNode{ID: hit.Memory.MemoryID, Label: truncateStr(hit.Memory.MemoryID, 16), Type: layerType})
+				nodes = append(nodes, GraphNode{ID: hit.Memory.MemoryID, Type: layerType})
 			}
-			edges = append(edges, GraphEdge{
-				ID:     hit.ViaEdgeID,
-				Source: result.Seed.MemoryID,
-				Target: hit.Memory.MemoryID,
-				Label:  hit.ViaEdgeType,
-			})
+			e, ok := via[hit.ViaEdgeID]
+			if !ok {
+				continue // the edge was removed between Traverse and Neighbors
+			}
+			edges = append(edges, GraphEdge{ID: e.EdgeID, Source: e.SourceMemoryID, Target: e.TargetMemoryID, Label: string(e.EdgeType)})
 		}
 	}
 
+	s.labelNodes(ctx, nodes)
 	nodeCount, edgeCountByType, _ := s.Graph.Stats(ctx, wsID)
 	return &GraphData{
 		Nodes:           nodes,
@@ -615,6 +577,95 @@ func (s *ServiceDataSource) GraphTraverse(ctx context.Context, wsID, seedMemID, 
 		NodeCount:       nodeCount,
 		EdgeCountByType: edgeCountByType,
 	}, nil
+}
+
+// traverseEdges resolves each hit's ViaEdgeID to its real endpoints. A
+// TraverseLayer names only the edge, not the node it was reached from, so
+// drawing every edge from the seed misplaced all edges beyond depth 1. The
+// edges come from one Neighbors call per non-leaf node (same direction and
+// types as the walk): O(nodes in layers 0..depth-1) queries, bounded by the
+// traverse result itself.
+func (s *ServiceDataSource) traverseEdges(ctx context.Context, wsID string, result adapter.TraverseResult, opts adapter.TraverseOpts) (map[string]types.Edge, error) {
+	want := map[string]bool{}
+	for _, layer := range result.Layers {
+		for _, hit := range layer {
+			want[hit.ViaEdgeID] = true
+		}
+	}
+	frontier := []string{result.Seed.MemoryID}
+	for i := 0; i+1 < len(result.Layers); i++ {
+		for _, hit := range result.Layers[i] {
+			frontier = append(frontier, hit.Memory.MemoryID)
+		}
+	}
+	found := make(map[string]types.Edge, len(want))
+	for _, id := range frontier {
+		if len(found) == len(want) {
+			break
+		}
+		edges, _, err := s.Graph.Neighbors(ctx, wsID, id, adapter.NeighborsOpts{Direction: opts.Direction, EdgeTypes: opts.EdgeTypes, K: opts.MaxEdges})
+		if err != nil {
+			return nil, fmt.Errorf("neighbors of %s: %w", id, err)
+		}
+		for _, e := range edges {
+			if want[e.EdgeID] {
+				found[e.EdgeID] = e
+			}
+		}
+	}
+	return found, nil
+}
+
+// labelNodes gives every node a readable memory name, loading all the
+// nodes' memories in one GetMemories call. Labels are cosmetic, so a
+// failed lookup keeps the short-ID labels rather than failing the graph.
+func (s *ServiceDataSource) labelNodes(ctx context.Context, nodes []GraphNode) {
+	ids := make([]string, len(nodes))
+	for i := range nodes {
+		ids[i] = nodes[i].ID
+		nodes[i].Label = shortID(nodes[i].ID)
+	}
+	mems, err := s.Metadata.GetMemories(ctx, ids)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]*types.Memory, len(mems))
+	for i := range mems {
+		byID[mems[i].ID] = &mems[i]
+	}
+	for i := range nodes {
+		if m := byID[nodes[i].ID]; m != nil {
+			nodes[i].Label = memoryName(m)
+		}
+	}
+}
+
+// memoryName is what the graph calls a memory: its title (or name, or
+// uploaded file name) tag, else its first heading or non-empty line, else
+// a short ID. At most 48 characters.
+func memoryName(m *types.Memory) string {
+	for _, k := range []string{"title", "name", "source_filename"} {
+		if v := strings.TrimSpace(m.Tags[k]); v != "" {
+			return clipRunes(v, 48)
+		}
+	}
+	for _, line := range strings.SplitN(m.Content, "\n", 20) {
+		if l := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#")); l != "" {
+			return clipRunes(l, 48)
+		}
+	}
+	return shortID(m.ID)
+}
+
+func shortID(id string) string { return clipRunes(id, 8) }
+
+// clipRunes cuts s to n runes, adding "…" when it cuts.
+func clipRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func (s *ServiceDataSource) GraphStats(ctx context.Context, wsID string) (int, map[string]int, error) {

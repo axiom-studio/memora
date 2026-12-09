@@ -118,6 +118,9 @@ func (h *Handler) handleGraphStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// partialGraphView renders the workspace graph explorer. It loads the
+// whole graph as soon as it opens, names every memory, and opens
+// Neighbors and Traverse on the most-connected memory by default.
 func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 	wsID := r.URL.Query().Get("ws")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -128,427 +131,584 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	edgeTypeChecks := ""
-	for _, et := range []string{"parent_of", "derived_from", "supersedes", "references", "session_of", "mentions", "vector_neighbor"} {
-		edgeTypeChecks += fmt.Sprintf(`<label style="display:inline-flex;align-items:center;gap:0.3rem"><input type="checkbox" class="edge-type-filter" value="%s" checked> %s</label> `, et, et)
+	for _, et := range edgeTypes {
+		edgeTypeChecks += fmt.Sprintf(`<label class="gx-check"><input type="checkbox" class="edge-type-filter" value="%s" checked> %s</label> `, et, et)
 	}
 
-	fmt.Fprintf(w, `<div class="card mb-2">
+	fmt.Fprintf(w, `<style>
+.gx-bar{display:flex;gap:0.75rem;align-items:end;margin-bottom:0.75rem;flex-wrap:wrap}
+.gx-bar select{min-width:16rem;max-width:28rem}
+.gx-check{display:inline-flex;align-items:center;gap:0.3rem;font-size:0.85rem}
+.gx-types{display:flex;gap:0.75rem;flex-wrap:wrap;margin:-0.25rem 0 0.75rem}
+.gx-main{display:flex;gap:0.75rem;flex-wrap:wrap}
+#graph-container{flex:1 1 32rem;min-width:0;height:620px;border:1px solid var(--border);border-radius:8px;background:var(--bg);position:relative;overflow:hidden}
+#graph-detail{flex:0 1 18rem;min-width:14rem;max-height:620px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:0.75rem;font-size:0.85rem}
+#graph-detail h4{margin:0 0 0.25rem;font-size:1rem;word-break:break-word}
+#graph-detail ul{list-style:none;padding:0;margin:0.5rem 0}
+#graph-detail li{display:flex;gap:0.5rem;align-items:flex-start;padding:0.3rem 0;cursor:pointer;border-bottom:1px solid var(--border)}
+#graph-detail li .gx-swatch{margin-top:0.3rem}
+#graph-detail li span.gx-link{display:block;word-break:break-word}
+#graph-detail li small{display:block;color:var(--text-muted)}
+#graph-detail li:hover span.gx-link{text-decoration:underline}
+.gx-swatch{display:inline-block;width:0.7rem;height:0.7rem;border-radius:2px;flex:none}
+.gx-legend{position:absolute;top:0.5rem;left:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;max-width:calc(100%% - 9rem);z-index:2}
+.gx-legend button{display:inline-flex;align-items:center;gap:0.3rem;font-size:0.75rem;padding:0.15rem 0.45rem;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);color:var(--text);cursor:pointer}
+.gx-legend button.off{opacity:0.35;text-decoration:line-through}
+.gx-tools{position:absolute;top:0.5rem;right:0.5rem;display:flex;gap:0.35rem;z-index:2}
+.gx-tools button,.gx-tools label{font-size:0.75rem;padding:0.15rem 0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;gap:0.3rem}
+</style>
+<div class="card mb-2">
 <h3 class="card-title">Context Graph</h3>
 <div class="tabs" style="margin-bottom:0.75rem">
-  <a class="tab active" onclick="showGraphTab('overview',this)">Overview</a>
-  <a class="tab" onclick="showGraphTab('neighbors',this)">Neighbors</a>
-  <a class="tab" onclick="showGraphTab('traverse',this)">Traverse</a>
+  <a class="tab active" data-tab="overview" onclick="showGraphTab('overview',this)">Overview</a>
+  <a class="tab" data-tab="neighbors" onclick="showGraphTab('neighbors',this)">Neighbors</a>
+  <a class="tab" data-tab="traverse" onclick="showGraphTab('traverse',this)">Traverse</a>
 </div>
 
-<div id="graph-tab-overview">
-  <div style="display:flex;gap:0.75rem;align-items:end;margin-bottom:0.75rem;flex-wrap:wrap">
-    <label>Seed Memory <span class="text-muted">(optional)</span>
-      <input type="text" id="graph-seed" placeholder="memory UUID, e.g. 7d4e2a91-5b3c-4f8e-a1d6-9c0b2e7f3a58 (leave empty for full graph)" list="graph-seed-suggest"
-        hx-get="/ui/partials/memory-suggest?ws=%s" hx-trigger="keyup changed delay:250ms" hx-target="#graph-seed-suggest" hx-swap="innerHTML" name="q">
-      <datalist id="graph-seed-suggest"></datalist>
-    </label>
-    <label>Depth
-      <input type="number" id="graph-depth" value="2" min="1" max="5" style="width:70px">
-    </label>
-    <button class="btn btn-primary" onclick="loadGraph()">Load Graph</button>
-  </div>
+<div id="graph-tab-overview" class="gx-bar">
+  <label>Focus on <select id="graph-seed"><option value="">All memories</option></select></label>
+  <label>Depth <input type="number" id="graph-depth" value="2" min="1" max="5" style="width:70px"></label>
+  <button class="btn btn-secondary" onclick="loadGraph()">Reload</button>
 </div>
 
 <div id="graph-tab-neighbors" style="display:none">
-  <div style="display:flex;gap:0.75rem;align-items:end;margin-bottom:0.75rem;flex-wrap:wrap">
-    <label>Memory ID <span style="color:var(--danger)">*</span>
-      <input type="text" id="nb-memory-id" placeholder="memory UUID, e.g. 7d4e2a91-5b3c-4f8e-a1d6-9c0b2e7f3a58" required list="nb-mem-suggest"
-        hx-get="/ui/partials/memory-suggest?ws=%s" hx-trigger="keyup changed delay:250ms" hx-target="#nb-mem-suggest" hx-swap="innerHTML" name="q">
-      <datalist id="nb-mem-suggest"></datalist>
-    </label>
-    <label>Direction
-      <select id="nb-direction"><option value="both">both</option><option value="out">out</option><option value="in">in</option></select>
-    </label>
-    <label>K
-      <input type="number" id="nb-k" value="50" min="1" max="200" style="width:70px">
-    </label>
-    <button class="btn btn-primary" onclick="loadNeighbors()">Query Neighbors</button>
+  <div class="gx-bar">
+    <label>Memory <select id="nb-memory-id"></select></label>
+    <label>Direction <select id="nb-direction"><option value="both">both</option><option value="out">out</option><option value="in">in</option></select></label>
+    <label>Max neighbors <input type="number" id="nb-k" value="50" min="1" max="200" style="width:80px"></label>
   </div>
-  <div style="margin-bottom:0.75rem"><label style="font-size:0.85rem;font-weight:600">Edge Types</label><div id="nb-edge-types" style="display:flex;gap:0.75rem;flex-wrap:wrap;margin-top:0.25rem">%s</div></div>
+  <div id="nb-edge-types" class="gx-types">%s</div>
 </div>
 
 <div id="graph-tab-traverse" style="display:none">
-  <div style="display:flex;gap:0.75rem;align-items:end;margin-bottom:0.75rem;flex-wrap:wrap">
-    <label>Seed Memory <span style="color:var(--danger)">*</span>
-      <input type="text" id="tr-seed" placeholder="memory UUID, e.g. 7d4e2a91-5b3c-4f8e-a1d6-9c0b2e7f3a58" required list="tr-seed-suggest"
-        hx-get="/ui/partials/memory-suggest?ws=%s" hx-trigger="keyup changed delay:250ms" hx-target="#tr-seed-suggest" hx-swap="innerHTML" name="q">
-      <datalist id="tr-seed-suggest"></datalist>
-    </label>
-    <label>Depth
-      <input type="number" id="tr-depth" value="2" min="1" max="5" style="width:70px">
-    </label>
-    <label>Direction
-      <select id="tr-direction"><option value="both">both</option><option value="out">out</option><option value="in">in</option></select>
-    </label>
-    <button class="btn btn-primary" onclick="loadTraverse()">Run Traverse</button>
+  <div class="gx-bar">
+    <label>Start from <select id="tr-seed"></select></label>
+    <label>Depth <input type="number" id="tr-depth" value="2" min="1" max="5" style="width:70px"></label>
+    <label>Direction <select id="tr-direction"><option value="both">both</option><option value="out">out</option><option value="in">in</option></select></label>
   </div>
-  <div style="margin-bottom:0.75rem"><label style="font-size:0.85rem;font-weight:600">Edge Types</label><div id="tr-edge-types" style="display:flex;gap:0.75rem;flex-wrap:wrap;margin-top:0.25rem">%s</div></div>
+  <div id="tr-edge-types" class="gx-types">%s</div>
 </div>
 
-<div id="graph-stats" class="text-muted mb-1"></div>
-<div id="graph-container" style="width:100%%;height:600px;border:1px solid var(--border);border-radius:8px;background:var(--bg-secondary);position:relative;overflow:hidden">
-  <div id="graph-empty" style="display:flex;align-items:center;justify-content:center;height:100%%">
-    <p class="text-muted">Select a query mode and click the button to visualize the graph.</p>
+<div id="graph-stats" class="text-muted mb-1">Loading graph…</div>
+<div class="gx-main">
+  <div id="graph-container">
+    <div id="graph-legend" class="gx-legend"></div>
+    <div class="gx-tools">
+      <label title="Show every memory name, even where names overlap"><input type="checkbox" id="graph-labels"> All names</label>
+      <button type="button" onclick="fitGraph()" title="Fit the graph to the view">Fit</button>
+    </div>
+    <div id="graph-empty" style="display:flex;align-items:center;justify-content:center;height:100%%">
+      <p class="text-muted">Loading graph…</p>
+    </div>
+    <canvas id="graph-canvas" role="img" aria-label="Context graph: memories and the edges between them" style="display:none"></canvas>
   </div>
-  <canvas id="graph-canvas" role="img" aria-label="Context graph visualization showing memory nodes and their edge relationships" style="display:none;width:100%%;height:100%%"></canvas>
+  <aside id="graph-detail" aria-live="polite"><p class="text-muted">Click a memory to see its links.</p></aside>
 </div>
-<p class="text-muted" style="font-size:0.8rem;margin-top:0.5rem">Double-click a node to view memory details. Scroll to zoom. Drag to pan.</p>
+<p class="text-muted" style="font-size:0.8rem;margin-top:0.5rem">Hover a memory to highlight its links · click to inspect · double-click to open · drag to move · scroll to zoom · click a legend entry to hide that edge type.</p>
 <div id="graph-a11y-table" class="sr-only" aria-live="polite"></div>
-<div id="graph-tooltip" style="display:none;position:fixed;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:0.5rem;font-size:0.85rem;box-shadow:0 2px 8px rgba(0,0,0,0.15);z-index:1000;max-width:300px"></div>
-</div>`,
-		template.HTMLEscapeString(wsID),
-		template.HTMLEscapeString(wsID), edgeTypeChecks,
-		template.HTMLEscapeString(wsID), edgeTypeChecks)
+<div id="graph-tooltip" style="display:none;position:fixed;background:var(--bg-card);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:0.5rem;font-size:0.85rem;box-shadow:var(--shadow);z-index:1000;max-width:320px"></div>
+</div>`, edgeTypeChecks, edgeTypeChecks)
 
 	fmt.Fprintf(w, `<script>
 var wsID = %q;
 `, template.HTMLEscapeString(wsID))
 
-	fmt.Fprint(w, `
-function showGraphTab(name, el) {
-  ['overview','neighbors','traverse'].forEach(function(t) {
-    document.getElementById('graph-tab-'+t).style.display = t===name ? 'block' : 'none';
-  });
-  el.parentElement.querySelectorAll('.tab').forEach(function(a) { a.classList.remove('active'); });
-  el.classList.add('active');
+	fmt.Fprint(w, graphViewJS)
 }
 
-function getCheckedEdgeTypes(containerId) {
-  var checks = document.querySelectorAll('#' + containerId + ' .edge-type-filter:checked');
+// graphViewJS is the graph explorer's client: data loading, the memory
+// pickers, a force-directed canvas renderer and the detail panel. Memory
+// names are user content: they reach the DOM only through textContent or
+// escapeHtml, and the canvas only through fillText.
+const graphViewJS = `
+var EDGE_COLORS = {
+  parent_of: '#8b5cf6', derived_from: '#f59e0b', supersedes: '#ef4444', references: '#10b981',
+  session_of: '#06b6d4', mentions: '#3b82f6', vector_neighbor: '#94a3b8'
+};
+var NODE_COLORS = { seed: '#f59e0b', layer_1: '#6366f1', layer_2: '#8b5cf6', layer_3: '#a855f7' };
+var graphIndex = null;   // whole-workspace view: names, degree, default seed
+var hiddenTypes = {};
+var view = null;         // what is on the canvas now
+var currentTab = 'overview';
+
+function edgeColor(t) { return EDGE_COLORS[t] || '#64748b'; }
+function nodeColor(t) { return NODE_COLORS[t] || '#6366f1'; }
+function cssVar(name, fallback) {
+  var v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+function escapeHtml(s) {
+  var d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML;
+}
+function setStats(text, isError) {
+  var el = document.getElementById('graph-stats');
+  el.textContent = text;
+  el.style.color = isError ? 'var(--danger)' : '';
+}
+function nameOf(id) {
+  if (view && view.byId[id]) return view.byId[id].label;
+  if (graphIndex && graphIndex.byId[id]) return graphIndex.byId[id].label;
+  return id.slice(0, 8);
+}
+
+// fetchGraph runs one graph query and hands its result to done.
+function fetchGraph(url, done) {
+  setStats('Loading…');
+  fetch(url).then(function(r) { return r.json(); }).then(function(d) {
+    if (d.error) { setStats('Error: ' + d.error, true); return; }
+    done(d);
+  }).catch(function() { setStats('Could not load the graph.', true); });
+}
+
+// buildIndex remembers the whole workspace graph: every memory's name and
+// degree, and the most-connected memory as the default focus.
+function buildIndex(d) {
+  var byId = {}, degree = {};
+  (d.nodes || []).forEach(function(n) { byId[n.id] = n; degree[n.id] = 0; });
+  (d.edges || []).forEach(function(e) {
+    if (e.source in degree) degree[e.source]++;
+    if (e.target in degree) degree[e.target]++;
+  });
+  var best = null;
+  Object.keys(degree).forEach(function(id) { if (best === null || degree[id] > degree[best]) best = id; });
+  graphIndex = { byId: byId, degree: degree, defaultSeed: best };
+  fillPicker('graph-seed', true);
+  fillPicker('nb-memory-id', false);
+  fillPicker('tr-seed', false);
+}
+
+// fillPicker lists the memories by name (with their link count),
+// most-connected first is preselected for the required pickers.
+function fillPicker(id, withAll) {
+  var sel = document.getElementById(id);
+  var keep = sel.value;
+  sel.innerHTML = '';
+  if (withAll) {
+    var all = document.createElement('option');
+    all.value = ''; all.textContent = 'All memories';
+    sel.appendChild(all);
+  }
+  var ids = Object.keys(graphIndex.byId).sort(function(a, b) {
+    return graphIndex.byId[a].label.localeCompare(graphIndex.byId[b].label);
+  });
+  ids.forEach(function(mid) {
+    var o = document.createElement('option');
+    o.value = mid;
+    o.textContent = graphIndex.byId[mid].label + '  (' + graphIndex.degree[mid] + ' links)';
+    sel.appendChild(o);
+  });
+  if (keep && graphIndex.byId[keep]) sel.value = keep;
+  else if (!withAll && graphIndex.defaultSeed) sel.value = graphIndex.defaultSeed;
+}
+
+function checkedTypes(containerId) {
   var types = [];
-  checks.forEach(function(c) { types.push(c.value); });
+  document.querySelectorAll('#' + containerId + ' .edge-type-filter:checked').forEach(function(c) { types.push(c.value); });
   return types;
 }
 
-function displayGraphResult(data) {
-  if (data.error) {
-    document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Error: ' + escapeHtml(data.error) + '</span>';
-    return;
-  }
-  var parts = [data.node_count + ' nodes'];
-  if (data.edge_count_by_type) {
-    var total = 0;
-    for (var t in data.edge_count_by_type) total += data.edge_count_by_type[t];
-    parts.push(total + ' edges');
-    var types = [];
-    for (var t in data.edge_count_by_type) types.push(t + ': ' + data.edge_count_by_type[t]);
-    if (types.length) parts.push('(' + types.join(', ') + ')');
-  }
-  var rendered = (data.nodes || []).length + ' nodes, ' + (data.edges || []).length + ' edges rendered';
-  document.getElementById('graph-stats').textContent = parts.join(' · ') + ' | ' + rendered;
-  renderGraph(data.nodes || [], data.edges || []);
+function showGraphTab(name, el) {
+  currentTab = name;
+  ['overview', 'neighbors', 'traverse'].forEach(function(t) {
+    document.getElementById('graph-tab-' + t).style.display = t === name ? (t === 'overview' ? 'flex' : 'block') : 'none';
+  });
+  el.parentElement.querySelectorAll('.tab').forEach(function(a) { a.classList.remove('active'); });
+  el.classList.add('active');
+  runCurrentTab();
+}
+
+function runCurrentTab() {
+  if (currentTab === 'neighbors') loadNeighbors();
+  else if (currentTab === 'traverse') loadTraverse();
+  else loadGraph();
+}
+
+// focusMemory switches to a tab with the given memory selected.
+function focusMemory(id, tab) {
+  ['graph-seed', 'nb-memory-id', 'tr-seed'].forEach(function(s) { document.getElementById(s).value = id; });
+  showGraphTab(tab, document.querySelector('.tab[data-tab="' + tab + '"]'));
 }
 
 function loadGraph() {
-  var seed = document.getElementById('graph-seed').value.trim();
-  var depth = document.getElementById('graph-depth').value;
+  var seed = document.getElementById('graph-seed').value;
+  var depth = document.getElementById('graph-depth').value || 2;
   var url = '/ui/api/graph/data?ws=' + encodeURIComponent(wsID) + '&depth=' + depth;
   if (seed) url += '&seed=' + encodeURIComponent(seed);
-  fetch(url).then(function(r) { return r.json(); }).then(displayGraphResult).catch(function() {
-    document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Fetch failed</span>';
+  fetchGraph(url, function(d) {
+    if (!seed) buildIndex(d);
+    showResult(d, seed, seed ? 'Around “' + nameOf(seed) + '”' : 'Whole workspace');
   });
 }
 
 function loadNeighbors() {
-  var memID = document.getElementById('nb-memory-id').value.trim();
-  if (!memID) { document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Memory ID is required</span>'; return; }
-  var dir = document.getElementById('nb-direction').value;
-  var k = document.getElementById('nb-k').value;
-  var types = getCheckedEdgeTypes('nb-edge-types');
-  var url = '/ui/api/graph/neighbors?ws=' + encodeURIComponent(wsID) + '&memory_id=' + encodeURIComponent(memID) + '&direction=' + dir + '&k=' + k;
-  if (types.length < 7) url += '&edge_types=' + types.join(',');
-  fetch(url).then(function(r) { return r.json(); }).then(displayGraphResult).catch(function() {
-    document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Fetch failed</span>';
-  });
+  var memID = document.getElementById('nb-memory-id').value;
+  if (!memID) { setStats('This workspace has no memories yet.'); return; }
+  var url = '/ui/api/graph/neighbors?ws=' + encodeURIComponent(wsID) + '&memory_id=' + encodeURIComponent(memID) +
+    '&direction=' + document.getElementById('nb-direction').value + '&k=' + (document.getElementById('nb-k').value || 50);
+  var types = checkedTypes('nb-edge-types');
+  if (types.length < EDGE_TYPE_COUNT) url += '&edge_types=' + types.join(',');
+  fetchGraph(url, function(d) { showResult(d, memID, 'Neighbors of “' + nameOf(memID) + '”'); });
 }
 
 function loadTraverse() {
-  var seed = document.getElementById('tr-seed').value.trim();
-  if (!seed) { document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Seed memory is required</span>'; return; }
-  var depth = document.getElementById('tr-depth').value;
-  var dir = document.getElementById('tr-direction').value;
-  var types = getCheckedEdgeTypes('tr-edge-types');
-  var url = '/ui/api/graph/traverse?ws=' + encodeURIComponent(wsID) + '&seed=' + encodeURIComponent(seed) + '&depth=' + depth + '&direction=' + dir;
-  if (types.length < 7) url += '&edge_types=' + types.join(',');
-  fetch(url).then(function(r) { return r.json(); }).then(displayGraphResult).catch(function() {
-    document.getElementById('graph-stats').innerHTML = '<span style="color:var(--danger)">Fetch failed</span>';
-  });
+  var seed = document.getElementById('tr-seed').value;
+  if (!seed) { setStats('This workspace has no memories yet.'); return; }
+  var url = '/ui/api/graph/traverse?ws=' + encodeURIComponent(wsID) + '&seed=' + encodeURIComponent(seed) +
+    '&depth=' + (document.getElementById('tr-depth').value || 2) + '&direction=' + document.getElementById('tr-direction').value;
+  var types = checkedTypes('tr-edge-types');
+  if (types.length < EDGE_TYPE_COUNT) url += '&edge_types=' + types.join(',');
+  fetchGraph(url, function(d) { showResult(d, seed, 'Traverse from “' + nameOf(seed) + '”'); });
+}
+var EDGE_TYPE_COUNT = Object.keys(EDGE_COLORS).length;
+
+function showResult(d, seedId, title) {
+  var nodes = d.nodes || [], edges = d.edges || [];
+  var parts = [title + ': ' + nodes.length + ' memories, ' + edges.length + ' links shown'];
+  if (d.node_count) parts.push('workspace: ' + d.node_count + ' memories in the graph');
+  setStats(parts.join(' · '));
+  renderGraph(nodes, edges, seedId);
 }
 
-var EDGE_COLORS = {
-  'related_to': '#6366f1',
-  'derived_from': '#f59e0b',
-  'supersedes': '#ef4444',
-  'references': '#10b981',
-  'part_of': '#8b5cf6',
-  'vector_neighbor': '#94a3b8'
-};
+// ---- rendering --------------------------------------------------------
 
-function edgeColor(type) {
-  return EDGE_COLORS[type] || '#64748b';
-}
-
-function renderGraph(nodes, edges) {
+function renderGraph(nodes, edges, seedId) {
   var container = document.getElementById('graph-container');
   var canvas = document.getElementById('graph-canvas');
   var empty = document.getElementById('graph-empty');
-
   if (!nodes.length) {
-    empty.style.display = 'flex';
+    view = null;
     canvas.style.display = 'none';
-    empty.innerHTML = '<p class="text-muted">No graph data. Try a different seed or check that edges exist.</p>';
+    empty.style.display = 'flex';
+    empty.innerHTML = '<p class="text-muted">No memories to show here. Add memories, or link them from a memory&rsquo;s Edges tab.</p>';
+    document.getElementById('graph-legend').innerHTML = '';
+    showDetail(null);
     return;
   }
-
   empty.style.display = 'none';
   canvas.style.display = 'block';
-  canvas.width = container.clientWidth;
-  canvas.height = container.clientHeight;
 
-  var adj = {};
-  nodes.forEach(function(n) { adj[n.id] = []; });
+  var byId = {}, idx = {}, adj = {}, degree = {};
+  nodes.forEach(function(n, i) { byId[n.id] = n; idx[n.id] = i; adj[n.id] = {}; degree[n.id] = 0; });
+  edges = edges.filter(function(e) { return e.source in idx && e.target in idx && e.source !== e.target; });
   edges.forEach(function(e) {
-    if (adj[e.source]) adj[e.source].push(e.target);
-    if (adj[e.target]) adj[e.target].push(e.source);
+    adj[e.source][e.target] = true; adj[e.target][e.source] = true;
+    degree[e.source]++; degree[e.target]++;
   });
 
-  var pos = layoutForceDirected(nodes, edges, canvas.width, canvas.height);
-  var state = { pos: pos, nodes: nodes, edges: edges, zoom: 1, panX: 0, panY: 0, drag: null, hover: null };
-
-  var a11y = document.getElementById('graph-a11y-table');
-  var html = '<table><caption>Graph nodes and edges</caption><thead><tr><th>Nodes (' + nodes.length + ')</th></tr></thead><tbody>';
-  nodes.forEach(function(n) { html += '<tr><td>' + escapeHtml(n.id) + ' (' + escapeHtml(n.type) + ')</td></tr>'; });
-  html += '</tbody></table><table><thead><tr><th>Source</th><th>Type</th><th>Target</th></tr></thead><tbody>';
-  edges.forEach(function(e) { html += '<tr><td>' + escapeHtml(e.source) + '</td><td>' + escapeHtml(e.label) + '</td><td>' + escapeHtml(e.target) + '</td></tr>'; });
-  html += '</tbody></table>';
-  a11y.innerHTML = html;
-
-  var ctx = canvas.getContext('2d');
-  draw(ctx, state);
-
-  canvas.onmousedown = function(ev) {
-    var p = canvasCoords(ev, canvas, state);
-    var hit = findNode(state, p.x, p.y);
-    if (hit) {
-      state.drag = { nodeIdx: hit, offX: state.pos[hit].x - p.x, offY: state.pos[hit].y - p.y };
-    } else {
-      state.drag = { pan: true, startX: ev.clientX, startY: ev.clientY, sPanX: state.panX, sPanY: state.panY };
-    }
+  view = {
+    nodes: nodes, edges: edges, byId: byId, idx: idx, adj: adj, degree: degree, seed: seedId || null,
+    pos: layout(nodes, edges, idx, seedId), zoom: 1, panX: 0, panY: 0,
+    // The focus memory starts selected (its links fill the panel) but does
+    // not dim the rest until the user hovers or clicks.
+    hover: null, selected: seedId && seedId in idx ? seedId : null, pinned: false, drag: null
   };
-  canvas.onmousemove = function(ev) {
-    var p = canvasCoords(ev, canvas, state);
-    if (state.drag && state.drag.nodeIdx !== undefined) {
-      state.pos[state.drag.nodeIdx].x = p.x + state.drag.offX;
-      state.pos[state.drag.nodeIdx].y = p.y + state.drag.offY;
-      draw(ctx, state);
-    } else if (state.drag && state.drag.pan) {
-      state.panX = state.drag.sPanX + (ev.clientX - state.drag.startX);
-      state.panY = state.drag.sPanY + (ev.clientY - state.drag.startY);
-      draw(ctx, state);
-    } else {
-      var hit = findNode(state, p.x, p.y);
-      state.hover = hit;
-      canvas.style.cursor = hit !== null ? 'pointer' : 'grab';
-      var tooltip = document.getElementById('graph-tooltip');
-      if (hit !== null) {
-        var n = state.nodes[hit];
-        tooltip.innerHTML = '<strong>' + escapeHtml(n.id) + '</strong><br>Type: ' + escapeHtml(n.type);
-        tooltip.style.display = 'block';
-        tooltip.style.left = (ev.clientX + 12) + 'px';
-        tooltip.style.top = (ev.clientY + 12) + 'px';
-      } else {
-        var edgeHit = findEdge(state, p.x, p.y);
-        if (edgeHit !== null) {
-          var e = state.edges[edgeHit];
-          tooltip.innerHTML = '<strong>' + escapeHtml(e.label) + '</strong><br>' + escapeHtml(e.source) + ' → ' + escapeHtml(e.target);
-          tooltip.style.display = 'block';
-          tooltip.style.left = (ev.clientX + 12) + 'px';
-          tooltip.style.top = (ev.clientY + 12) + 'px';
-        } else {
-          tooltip.style.display = 'none';
-        }
-      }
-    }
-  };
-  canvas.onmouseup = function(ev) { state.drag = null; };
-  canvas.onmouseleave = function() {
-    state.drag = null;
-    document.getElementById('graph-tooltip').style.display = 'none';
-  };
-  canvas.ondblclick = function(ev) {
-    var p = canvasCoords(ev, canvas, state);
-    var hit = findNode(state, p.x, p.y);
-    if (hit !== null) {
-      window.location.href = '/ui/workspaces/' + encodeURIComponent(wsID) + '/memories/' + encodeURIComponent(state.nodes[hit].id);
-    }
-  };
-  canvas.onwheel = function(ev) {
-    ev.preventDefault();
-    var factor = ev.deltaY > 0 ? 0.9 : 1.1;
-    var rect = canvas.getBoundingClientRect();
-    var mx = ev.clientX - rect.left;
-    var my = ev.clientY - rect.top;
-    state.panX = mx - (mx - state.panX) * factor;
-    state.panY = my - (my - state.panY) * factor;
-    state.zoom *= factor;
-    draw(ctx, state);
-  };
+  sizeCanvas();
+  fitGraph();
+  renderLegend();
+  renderA11y();
+  showDetail(view.selected);
+  bindCanvas(canvas);
 }
 
-function canvasCoords(ev, canvas, state) {
-  var rect = canvas.getBoundingClientRect();
-  return {
-    x: (ev.clientX - rect.left - state.panX) / state.zoom,
-    y: (ev.clientY - rect.top - state.panY) / state.zoom
-  };
+function radius(id) { return 7 + Math.min(14, 2.2 * Math.sqrt(view.degree[id] || 0)); }
+
+function sizeCanvas() {
+  var container = document.getElementById('graph-container');
+  var canvas = document.getElementById('graph-canvas');
+  var dpr = window.devicePixelRatio || 1;
+  view.w = container.clientWidth; view.h = container.clientHeight;
+  canvas.style.width = view.w + 'px'; canvas.style.height = view.h + 'px';
+  canvas.width = Math.round(view.w * dpr); canvas.height = Math.round(view.h * dpr);
+  view.dpr = dpr;
 }
 
-function findNode(state, x, y) {
-  var r = 20 / state.zoom;
-  for (var i = state.nodes.length - 1; i >= 0; i--) {
-    var dx = state.pos[i].x - x, dy = state.pos[i].y - y;
-    if (dx * dx + dy * dy < r * r) return i;
-  }
-  return null;
-}
-
-function findEdge(state, x, y) {
-  var nodeIdx = {};
-  state.nodes.forEach(function(n, i) { nodeIdx[n.id] = i; });
-  for (var i = 0; i < state.edges.length; i++) {
-    var e = state.edges[i];
-    var si = nodeIdx[e.source], ti = nodeIdx[e.target];
-    if (si === undefined || ti === undefined) continue;
-    var sx = state.pos[si].x, sy = state.pos[si].y;
-    var tx = state.pos[ti].x, ty = state.pos[ti].y;
-    var dx = tx - sx, dy = ty - sy;
-    var len = Math.sqrt(dx * dx + dy * dy);
-    if (len < 1) continue;
-    var t = ((x - sx) * dx + (y - sy) * dy) / (len * len);
-    t = Math.max(0, Math.min(1, t));
-    var px = sx + t * dx, py = sy + t * dy;
-    var dist = Math.sqrt((x - px) * (x - px) + (y - py) * (y - py));
-    if (dist < 6 / state.zoom) return i;
-  }
-  return null;
-}
-
-function draw(ctx, state) {
-  var w = ctx.canvas.width, h = ctx.canvas.height;
-  ctx.clearRect(0, 0, w, h);
-  ctx.save();
-  ctx.translate(state.panX, state.panY);
-  ctx.scale(state.zoom, state.zoom);
-
-  var nodeIdx = {};
-  state.nodes.forEach(function(n, i) { nodeIdx[n.id] = i; });
-
-  state.edges.forEach(function(e) {
-    var si = nodeIdx[e.source], ti = nodeIdx[e.target];
-    if (si === undefined || ti === undefined) return;
-    var sx = state.pos[si].x, sy = state.pos[si].y;
-    var tx = state.pos[ti].x, ty = state.pos[ti].y;
-    ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    ctx.lineTo(tx, ty);
-    ctx.strokeStyle = edgeColor(e.label);
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    var mx = (sx + tx) / 2, my = (sy + ty) / 2;
-    ctx.font = '10px monospace';
-    ctx.fillStyle = edgeColor(e.label);
-    ctx.textAlign = 'center';
-    ctx.fillText(e.label, mx, my - 4);
-
-    var angle = Math.atan2(ty - sy, tx - sx);
-    var r = 14;
-    var ax = tx - r * Math.cos(angle), ay = ty - r * Math.sin(angle);
-    ctx.beginPath();
-    ctx.moveTo(ax, ay);
-    ctx.lineTo(ax - 8 * Math.cos(angle - 0.3), ay - 8 * Math.sin(angle - 0.3));
-    ctx.lineTo(ax - 8 * Math.cos(angle + 0.3), ay - 8 * Math.sin(angle + 0.3));
-    ctx.closePath();
-    ctx.fillStyle = edgeColor(e.label);
-    ctx.fill();
-  });
-
-  state.nodes.forEach(function(n, i) {
-    var x = state.pos[i].x, y = state.pos[i].y;
-    ctx.beginPath();
-    ctx.arc(x, y, 12, 0, 2 * Math.PI);
-    ctx.fillStyle = n.type === 'seed' ? '#6366f1' : '#334155';
-    ctx.fill();
-    ctx.strokeStyle = state.hover === i ? '#f59e0b' : '#94a3b8';
-    ctx.lineWidth = state.hover === i ? 3 : 1.5;
-    ctx.stroke();
-    ctx.font = '11px monospace';
-    ctx.fillStyle = '#e2e8f0';
-    ctx.textAlign = 'center';
-    ctx.fillText(n.label, x, y + 24);
-  });
-
-  ctx.restore();
-}
-
-function layoutForceDirected(nodes, edges, width, height) {
+// layout is a Fruchterman-Reingold force layout, O(iterations * n^2): fine
+// for the console's 200-memory cap. The focus memory is pinned at the centre.
+function layout(nodes, edges, idx, seedId) {
+  var n = nodes.length, area = 1000 * 700, k = Math.sqrt(area / Math.max(n, 1)) * 0.9;
   var pos = nodes.map(function(_, i) {
-    var angle = (2 * Math.PI * i) / nodes.length;
-    var r = Math.min(width, height) * 0.35;
-    return { x: width / 2 + r * Math.cos(angle), y: height / 2 + r * Math.sin(angle) };
+    var a = 2 * Math.PI * i / n, r = 220 + 40 * (i % 3);
+    return { x: r * Math.cos(a), y: r * Math.sin(a) };
   });
-
-  var nodeIdx = {};
-  nodes.forEach(function(n, i) { nodeIdx[n.id] = i; });
-
-  for (var iter = 0; iter < 100; iter++) {
-    var fx = new Array(nodes.length).fill(0);
-    var fy = new Array(nodes.length).fill(0);
-
-    for (var i = 0; i < nodes.length; i++) {
-      for (var j = i + 1; j < nodes.length; j++) {
-        var dx = pos[j].x - pos[i].x, dy = pos[j].y - pos[i].y;
-        var dist = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
-        var force = 5000 / (dist * dist);
-        fx[i] -= force * dx / dist;
-        fy[i] -= force * dy / dist;
-        fx[j] += force * dx / dist;
-        fy[j] += force * dy / dist;
+  var pinned = seedId && seedId in idx ? idx[seedId] : -1;
+  if (pinned >= 0) pos[pinned] = { x: 0, y: 0 };
+  var temp = 120;
+  for (var it = 0; it < 300; it++) {
+    var dx = new Array(n).fill(0), dy = new Array(n).fill(0);
+    for (var i = 0; i < n; i++) {
+      for (var j = i + 1; j < n; j++) {
+        var vx = pos[i].x - pos[j].x, vy = pos[i].y - pos[j].y;
+        var d2 = Math.max(vx * vx + vy * vy, 0.01), f = k * k / d2;
+        dx[i] += vx * f; dy[i] += vy * f; dx[j] -= vx * f; dy[j] -= vy * f;
       }
     }
-
     edges.forEach(function(e) {
-      var si = nodeIdx[e.source], ti = nodeIdx[e.target];
-      if (si === undefined || ti === undefined) return;
-      var dx = pos[ti].x - pos[si].x, dy = pos[ti].y - pos[si].y;
-      var dist = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
-      var force = (dist - 120) * 0.05;
-      fx[si] += force * dx / dist;
-      fy[si] += force * dy / dist;
-      fx[ti] -= force * dx / dist;
-      fy[ti] -= force * dy / dist;
+      var a = idx[e.source], b = idx[e.target];
+      var vx = pos[a].x - pos[b].x, vy = pos[a].y - pos[b].y;
+      var d = Math.max(Math.sqrt(vx * vx + vy * vy), 0.01), f = d / k;
+      dx[a] -= vx * f; dy[a] -= vy * f; dx[b] += vx * f; dy[b] += vy * f;
     });
-
-    var damping = 0.8 * (1 - iter / 100);
-    for (var i = 0; i < nodes.length; i++) {
-      pos[i].x += fx[i] * damping;
-      pos[i].y += fy[i] * damping;
-      pos[i].x = Math.max(40, Math.min(width - 40, pos[i].x));
-      pos[i].y = Math.max(40, Math.min(height - 40, pos[i].y));
+    for (var m = 0; m < n; m++) {
+      if (m === pinned) continue;
+      var len = Math.max(Math.sqrt(dx[m] * dx[m] + dy[m] * dy[m]), 0.01);
+      pos[m].x += dx[m] / len * Math.min(len, temp);
+      pos[m].y += dy[m] / len * Math.min(len, temp);
     }
+    temp *= 0.985;
   }
   return pos;
 }
 
-function escapeHtml(s) {
-  var d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
+function fitGraph() {
+  if (!view) return;
+  var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  view.pos.forEach(function(p) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  });
+  var padX = 110, padTop = 56, padBottom = 40;
+  var bw = Math.max(maxX - minX, 1), bh = Math.max(maxY - minY, 1);
+  view.zoom = Math.min((view.w - 2 * padX) / bw, (view.h - padTop - padBottom) / bh, 1.6);
+  view.panX = view.w / 2 - (minX + bw / 2) * view.zoom;
+  view.panY = padTop + (view.h - padTop - padBottom) / 2 - (minY + bh / 2) * view.zoom;
+  draw();
 }
-</script>`)
+
+function toScreen(p) { return { x: p.x * view.zoom + view.panX, y: p.y * view.zoom + view.panY }; }
+
+// focusSet is the hovered (else clicked) memory and its direct links.
+function focusId() { return view.hover || (view.pinned ? view.selected : null); }
+function focusSet() {
+  var f = focusId();
+  if (!f) return null;
+  var s = {}; s[f] = true;
+  Object.keys(view.adj[f]).forEach(function(id) { s[id] = true; });
+  return s;
 }
+
+function draw() {
+  if (!view) return;
+  var canvas = document.getElementById('graph-canvas'), ctx = canvas.getContext('2d');
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  ctx.clearRect(0, 0, view.w, view.h);
+  var focus = focusSet(), sans = cssVar('--sans', 'system-ui, sans-serif');
+  var textColor = cssVar('--text', '#e2e8f0'), pill = cssVar('--bg-card', '#1e293b');
+
+  view.edges.forEach(function(e) {
+    if (hiddenTypes[e.label]) return;
+    var a = toScreen(view.pos[view.idx[e.source]]), b = toScreen(view.pos[view.idx[e.target]]);
+    var f = focusId(), lit = !focus || e.source === f || e.target === f;
+    ctx.globalAlpha = lit ? (focus ? 0.95 : 0.55) : 0.08;
+    ctx.strokeStyle = edgeColor(e.label);
+    ctx.lineWidth = e.label === 'vector_neighbor' ? 1 : 1.8;
+    ctx.setLineDash(e.label === 'vector_neighbor' ? [4, 4] : []);
+    var ang = Math.atan2(b.y - a.y, b.x - a.x), rb = radius(e.target) * Math.min(view.zoom, 1.4) + 2;
+    var ex = b.x - rb * Math.cos(ang), ey = b.y - rb * Math.sin(ang);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.setLineDash([]);
+    if (e.label !== 'vector_neighbor') {
+      ctx.fillStyle = edgeColor(e.label);
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - 9 * Math.cos(ang - 0.35), ey - 9 * Math.sin(ang - 0.35));
+      ctx.lineTo(ex - 9 * Math.cos(ang + 0.35), ey - 9 * Math.sin(ang + 0.35));
+      ctx.closePath(); ctx.fill();
+    }
+  });
+  ctx.globalAlpha = 1;
+
+  var forceAll = document.getElementById('graph-labels').checked;
+  var labels = [];
+  view.nodes.forEach(function(n, i) {
+    var p = toScreen(view.pos[i]), r = radius(n.id) * Math.min(view.zoom, 1.4);
+    var dim = focus && !focus[n.id];
+    ctx.globalAlpha = dim ? 0.2 : 1;
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2 * Math.PI);
+    ctx.fillStyle = nodeColor(n.type); ctx.fill();
+    var mark = n.id === view.selected || n.id === view.hover;
+    ctx.lineWidth = mark ? 3 : 1.5;
+    ctx.strokeStyle = mark ? '#f59e0b' : 'rgba(255,255,255,0.85)';
+    ctx.stroke();
+    if (!dim) labels.push({ n: n, p: p, r: r });
+  });
+  ctx.globalAlpha = 1;
+
+  // Labels: the focused memories first, then the best connected; a label
+  // that would overlap one already placed is skipped unless "All names" is
+  // on, so names never pile on top of each other. O(labels^2).
+  var fid = focusId() || view.selected;
+  labels.sort(function(a, b) {
+    var fa = a.n.id === fid ? 2 : focus && focus[a.n.id] ? 1 : 0;
+    var fb = b.n.id === fid ? 2 : focus && focus[b.n.id] ? 1 : 0;
+    return fb - fa || view.degree[b.n.id] - view.degree[a.n.id];
+  });
+  ctx.font = '12px ' + sans;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  var placed = [];
+  labels.forEach(function(l) {
+    var text = l.n.label, tw = ctx.measureText(text).width, y = l.p.y + l.r + 11;
+    var box = { x0: l.p.x - tw / 2 - 5, x1: l.p.x + tw / 2 + 5, y0: y - 9, y1: y + 9 };
+    var clash = placed.some(function(b) { return box.x0 < b.x1 && b.x0 < box.x1 && box.y0 < b.y1 && b.y0 < box.y1; });
+    if (clash && !forceAll && l.n.id !== fid) return;
+    placed.push(box);
+    ctx.globalAlpha = 0.88; ctx.fillStyle = pill;
+    roundRect(ctx, l.p.x - tw / 2 - 5, y - 9, tw + 10, 18, 5); ctx.fill();
+    ctx.globalAlpha = 1; ctx.fillStyle = textColor;
+    ctx.fillText(text, l.p.x, y);
+  });
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function nodeAt(sx, sy) {
+  for (var i = view.nodes.length - 1; i >= 0; i--) {
+    var p = toScreen(view.pos[i]), r = radius(view.nodes[i].id) * Math.min(view.zoom, 1.4) + 3;
+    if ((p.x - sx) * (p.x - sx) + (p.y - sy) * (p.y - sy) <= r * r) return view.nodes[i].id;
+  }
+  return null;
+}
+
+function edgeAt(sx, sy) {
+  for (var i = 0; i < view.edges.length; i++) {
+    var e = view.edges[i];
+    if (hiddenTypes[e.label]) continue;
+    var a = toScreen(view.pos[view.idx[e.source]]), b = toScreen(view.pos[view.idx[e.target]]);
+    var vx = b.x - a.x, vy = b.y - a.y, l2 = vx * vx + vy * vy;
+    if (l2 < 1) continue;
+    var t = Math.max(0, Math.min(1, ((sx - a.x) * vx + (sy - a.y) * vy) / l2));
+    var px = a.x + t * vx - sx, py = a.y + t * vy - sy;
+    if (px * px + py * py < 25) return e;
+  }
+  return null;
+}
+
+function bindCanvas(canvas) {
+  var tooltip = document.getElementById('graph-tooltip');
+  function local(ev) { var r = canvas.getBoundingClientRect(); return { x: ev.clientX - r.left, y: ev.clientY - r.top }; }
+  function tip(html, ev) {
+    if (!html) { tooltip.style.display = 'none'; return; }
+    tooltip.innerHTML = html; tooltip.style.display = 'block';
+    tooltip.style.left = (ev.clientX + 14) + 'px'; tooltip.style.top = (ev.clientY + 14) + 'px';
+  }
+  canvas.onmousedown = function(ev) {
+    var p = local(ev), hit = nodeAt(p.x, p.y);
+    view.drag = { node: hit, x: p.x, y: p.y, panX: view.panX, panY: view.panY, moved: false };
+  };
+  canvas.onmousemove = function(ev) {
+    var p = local(ev), d = view.drag;
+    if (d) {
+      if (Math.abs(p.x - d.x) + Math.abs(p.y - d.y) > 3) d.moved = true;
+      if (d.node) {
+        var q = view.pos[view.idx[d.node]];
+        q.x = (p.x - view.panX) / view.zoom; q.y = (p.y - view.panY) / view.zoom;
+      } else {
+        view.panX = d.panX + p.x - d.x; view.panY = d.panY + p.y - d.y;
+      }
+      tip(null); draw(); return;
+    }
+    var hit = nodeAt(p.x, p.y);
+    if (hit !== view.hover) { view.hover = hit; draw(); }
+    canvas.style.cursor = hit ? 'pointer' : 'grab';
+    if (hit) {
+      tip('<strong>' + escapeHtml(view.byId[hit].label) + '</strong><br><span class="text-muted">' +
+        view.degree[hit] + ' links here · click to inspect</span>', ev);
+      return;
+    }
+    var e = edgeAt(p.x, p.y);
+    tip(e ? '<strong>' + escapeHtml(e.label) + '</strong><br>' + escapeHtml(nameOf(e.source)) + ' → ' + escapeHtml(nameOf(e.target)) : null, ev);
+  };
+  canvas.onmouseup = function() {
+    var d = view.drag; view.drag = null;
+    if (d && !d.moved) { view.selected = d.node; view.pinned = !!d.node; showDetail(d.node); draw(); }
+  };
+  canvas.onmouseleave = function() { view.drag = null; view.hover = null; tip(null); draw(); };
+  canvas.ondblclick = function(ev) {
+    var p = local(ev), hit = nodeAt(p.x, p.y);
+    if (hit) window.location.href = memoryURL(hit);
+  };
+  canvas.onwheel = function(ev) {
+    ev.preventDefault();
+    var p = local(ev), f = ev.deltaY > 0 ? 0.9 : 1.1;
+    view.panX = p.x - (p.x - view.panX) * f; view.panY = p.y - (p.y - view.panY) * f;
+    view.zoom *= f; draw();
+  };
+}
+
+function memoryURL(id) { return '/ui/workspaces/' + encodeURIComponent(wsID) + '/memories/' + encodeURIComponent(id); }
+
+function renderLegend() {
+  var counts = {};
+  view.edges.forEach(function(e) { counts[e.label] = (counts[e.label] || 0) + 1; });
+  var box = document.getElementById('graph-legend');
+  box.innerHTML = '';
+  Object.keys(counts).sort().forEach(function(t) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = hiddenTypes[t] ? 'off' : '';
+    b.title = 'Show or hide ' + t + ' links';
+    var sw = document.createElement('span');
+    sw.className = 'gx-swatch'; sw.style.background = edgeColor(t);
+    b.appendChild(sw);
+    b.appendChild(document.createTextNode(t + ' ' + counts[t]));
+    b.onclick = function() { hiddenTypes[t] = !hiddenTypes[t]; b.className = hiddenTypes[t] ? 'off' : ''; draw(); };
+    box.appendChild(b);
+  });
+}
+
+// showDetail fills the side panel for one memory: its name, id and every
+// link in the current view, each clickable.
+function showDetail(id) {
+  var panel = document.getElementById('graph-detail');
+  if (!id || !view || !view.byId[id]) {
+    panel.innerHTML = '<p class="text-muted">Click a memory to see its links.</p>';
+    return;
+  }
+  var links = view.edges.filter(function(e) { return e.source === id || e.target === id; });
+  var html = '<h4>' + escapeHtml(view.byId[id].label) + '</h4>' +
+    '<div class="text-muted" style="font-family:var(--mono);font-size:0.75rem;word-break:break-all">' + escapeHtml(id) + '</div>' +
+    '<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin:0.6rem 0">' +
+    '<a class="btn btn-sm btn-primary" href="' + memoryURL(id) + '">Open</a>' +
+    '<button class="btn btn-sm btn-secondary" type="button" data-go="neighbors">Neighbors</button>' +
+    '<button class="btn btn-sm btn-secondary" type="button" data-go="traverse">Traverse from here</button></div>' +
+    '<strong>' + links.length + ' link' + (links.length === 1 ? '' : 's') + ' in this view</strong><ul>';
+  links.forEach(function(e) {
+    var out = e.source === id, other = out ? e.target : e.source;
+    html += '<li data-id="' + escapeHtml(other) + '"><span class="gx-swatch" style="background:' + edgeColor(e.label) + '"></span>' +
+      '<div><span class="gx-link">' + escapeHtml(nameOf(other)) + '</span><small>' + (out ? '→ ' : '← ') + escapeHtml(e.label) + '</small></div></li>';
+  });
+  panel.innerHTML = html + '</ul>';
+  panel.querySelectorAll('li[data-id]').forEach(function(li) {
+    li.onclick = function() { view.selected = li.getAttribute('data-id'); view.pinned = true; showDetail(view.selected); draw(); };
+  });
+  panel.querySelectorAll('button[data-go]').forEach(function(b) {
+    b.onclick = function() { focusMemory(id, b.getAttribute('data-go')); };
+  });
+}
+
+function renderA11y() {
+  var html = '<table><caption>Memories in the graph</caption><thead><tr><th>Memory</th><th>Links</th></tr></thead><tbody>';
+  view.nodes.forEach(function(n) { html += '<tr><td>' + escapeHtml(n.label) + '</td><td>' + view.degree[n.id] + '</td></tr>'; });
+  html += '</tbody></table><table><caption>Links</caption><thead><tr><th>From</th><th>Type</th><th>To</th></tr></thead><tbody>';
+  view.edges.forEach(function(e) {
+    html += '<tr><td>' + escapeHtml(nameOf(e.source)) + '</td><td>' + escapeHtml(e.label) + '</td><td>' + escapeHtml(nameOf(e.target)) + '</td></tr>';
+  });
+  document.getElementById('graph-a11y-table').innerHTML = html + '</tbody></table>';
+}
+
+// Controls re-run the current view as soon as they change.
+['graph-tab-overview', 'graph-tab-neighbors', 'graph-tab-traverse'].forEach(function(t) {
+  document.getElementById(t).addEventListener('change', runCurrentTab);
+});
+document.getElementById('graph-labels').addEventListener('change', draw);
+window.onresize = function() { if (view) { sizeCanvas(); draw(); } };
+new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+// Open with the whole workspace graph; it also fills the memory pickers.
+requestAnimationFrame(loadGraph);
+</script>`
