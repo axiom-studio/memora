@@ -2,6 +2,10 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/axiom-studio/memora/pkg/types"
@@ -105,6 +109,85 @@ func TestMemoryName_FallsBackAndClipsByRunes(t *testing.T) {
 	} {
 		if got := memoryName(&tc.m); got != tc.want {
 			t.Errorf("memoryName(%+v) = %q, want %q", tc.m.Tags, got, tc.want)
+		}
+	}
+}
+
+// queryGraph calls the graph query endpoint and decodes its answer.
+func queryGraph(t *testing.T, h *Handler, params url.Values) (int, map[string]any) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.handleGraphQuery(w, httptest.NewRequest("GET", "/ui/api/graph/query?"+params.Encode(), nil))
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", w.Body.String(), err)
+	}
+	return w.Code, out
+}
+
+// The graph query returns the memories recall pulls in, ranked from 1,
+// one entry per memory even when several of its cells match, and only
+// matching memories (#5705).
+func TestGraphQuery_RanksMemoriesOncePerMemory(t *testing.T) {
+	ds, svc := realDataSource(t)
+	ctx := context.Background()
+	ws := &types.Workspace{Name: "query"}
+	if err := svc.Metadata.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	ids := map[string]string{}
+	for name, content := range map[string]string{
+		"twice": "# Peers\n\nfederation peer key rotation\n\n# More\n\nthe peer key is sealed",
+		"once":  "a note that mentions the peer key once",
+		"none":  "unrelated text about chunkers",
+	} {
+		m, err := ds.ImprintMemory(ctx, ws.ID, api.ImprintRequest{Content: content, ChunkerID: "markdown"})
+		if err != nil {
+			t.Fatalf("ImprintMemory %s: %v", name, err)
+		}
+		ids[name] = m.ID
+	}
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+
+	code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {"peer key"}, "mode": {"keyword"}})
+	if code != 200 {
+		t.Fatalf("status %d: %v", code, out)
+	}
+	hits, _ := out["hits"].([]any)
+	got := map[string]int{}
+	for i, x := range hits {
+		hit := x.(map[string]any)
+		id := hit["memory_id"].(string)
+		if _, dup := got[id]; dup {
+			t.Fatalf("memory %s listed twice: %v", id, hits)
+		}
+		if int(hit["rank"].(float64)) != i+1 {
+			t.Errorf("hit %d has rank %v", i, hit["rank"])
+		}
+		got[id] = i + 1
+	}
+	if got[ids["twice"]] == 0 || got[ids["once"]] == 0 {
+		t.Errorf("both matching memories should be pulled in; got %v (ids %v)", got, ids)
+	}
+	if got[ids["none"]] != 0 {
+		t.Errorf("the non-matching memory was pulled in: %v", got)
+	}
+}
+
+func TestGraphQuery_RejectsBadInput(t *testing.T) {
+	ds, _ := realDataSource(t)
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+	ws := "65727904-2abe-4a88-a7a5-853476162254"
+	for name, params := range map[string]url.Values{
+		"no query": {"ws": {ws}, "q": {"   "}},
+		"bad mode": {"ws": {ws}, "q": {"peer"}, "mode": {"lookup"}},
+		"too long": {"ws": {ws}, "q": {strings.Repeat("a", 501)}},
+		"no ws":    {"q": {"peer"}},
+	} {
+		if code, out := queryGraph(t, h, params); code != 400 || out["error"] == nil {
+			t.Errorf("%s: got %d %v, want 400 with an error", name, code, out)
 		}
 	}
 }

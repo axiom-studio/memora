@@ -96,6 +96,61 @@ func (h *Handler) handleGraphTraverse(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+// graphQueryHit is one memory a graph query pulled in, ranked from 1.
+type graphQueryHit struct {
+	MemoryID string  `json:"memory_id"`
+	Rank     int     `json:"rank"`
+	Score    float64 `json:"score"`
+	Text     string  `json:"text"`
+}
+
+// graphQueryModes are the recall modes the graph query box offers.
+var graphQueryModes = map[string]bool{"keyword": true, "vector": true, "hybrid": true}
+
+// handleGraphQuery runs the workspace recall the API uses and returns the
+// memories it pulled in, ranked best first, so the graph can highlight
+// them.
+func (h *Handler) handleGraphQuery(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	wsID := r.URL.Query().Get("ws")
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = "hybrid"
+	}
+	k, _ := strconv.Atoi(r.URL.Query().Get("k"))
+	if k <= 0 || k > 50 {
+		k = 10
+	}
+	switch {
+	case h.data == nil || wsID == "":
+		http.Error(w, `{"error":"missing workspace"}`, http.StatusBadRequest)
+		return
+	case query == "":
+		http.Error(w, `{"error":"enter one or more keywords"}`, http.StatusBadRequest)
+		return
+	case len(query) > 500:
+		http.Error(w, `{"error":"query is longer than 500 characters"}`, http.StatusBadRequest)
+		return
+	case !graphQueryModes[mode]:
+		http.Error(w, `{"error":"mode must be keyword, vector or hybrid"}`, http.StatusBadRequest)
+		return
+	}
+
+	resp, err := h.data.Recall(r.Context(), wsID, query, mode, k)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "query failed: " + err.Error()})
+		return
+	}
+	// Recall already collapses to the best cell per memory, best first.
+	hits := make([]graphQueryHit, len(resp.Results))
+	for i, hit := range resp.Results {
+		hits[i] = graphQueryHit{MemoryID: hit.MemoryID, Rank: i + 1, Score: hit.Score, Text: hit.Text}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"mode": mode, "hits": hits, "degraded": resp.Degraded})
+}
+
 func (h *Handler) handleGraphStats(w http.ResponseWriter, r *http.Request) {
 	wsID := r.URL.Query().Get("ws")
 	if h.data == nil || wsID == "" {
@@ -151,6 +206,7 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 #graph-detail li small{display:block;color:var(--text-muted)}
 #graph-detail li:hover span.gx-link{text-decoration:underline}
 .gx-swatch{display:inline-block;width:0.7rem;height:0.7rem;border-radius:2px;flex:none}
+.gx-rank{flex:none;min-width:1.4rem;height:1.4rem;border-radius:999px;background:#22c55e;color:#052e16;font-weight:700;font-size:0.75rem;display:inline-flex;align-items:center;justify-content:center}
 .gx-legend{position:absolute;top:0.5rem;left:0.5rem;display:flex;flex-wrap:wrap;gap:0.35rem;max-width:calc(100%% - 9rem);z-index:2}
 .gx-legend button{display:inline-flex;align-items:center;gap:0.3rem;font-size:0.75rem;padding:0.15rem 0.45rem;border:1px solid var(--border);border-radius:999px;background:var(--bg-card);color:var(--text);cursor:pointer}
 .gx-legend button.off{opacity:0.35;text-decoration:line-through}
@@ -159,6 +215,16 @@ func (h *Handler) partialGraphView(w http.ResponseWriter, r *http.Request) {
 </style>
 <div class="card mb-2">
 <h3 class="card-title">Context Graph</h3>
+<form class="gx-bar" id="graph-query" onsubmit="runQuery();return false" style="padding:0.6rem;border:1px solid var(--border);border-radius:8px">
+  <label style="flex:1 1 18rem">Which memories does a query pull in?
+    <input type="search" id="gq-text" placeholder="keywords, e.g. peer key federation secret" style="width:100%%" maxlength="500">
+  </label>
+  <label>Mode <select id="gq-mode"><option value="hybrid">hybrid</option><option value="keyword">keyword</option><option value="vector">vector</option></select></label>
+  <label>Top <input type="number" id="gq-k" value="10" min="1" max="50" style="width:64px"></label>
+  <label class="gx-check" title="Show only the matches and the memories directly linked to them"><input type="checkbox" id="gq-expand"> Matches + neighbours only</label>
+  <button class="btn btn-primary" type="submit">Find</button>
+  <button class="btn btn-secondary" type="button" onclick="clearQuery()">Clear</button>
+</form>
 <div class="tabs" style="margin-bottom:0.75rem">
   <a class="tab active" data-tab="overview" onclick="showGraphTab('overview',this)">Overview</a>
   <a class="tab" data-tab="neighbors" onclick="showGraphTab('neighbors',this)">Neighbors</a>
@@ -227,6 +293,8 @@ var EDGE_COLORS = {
 };
 var NODE_COLORS = { seed: '#f59e0b', layer_1: '#6366f1', layer_2: '#8b5cf6', layer_3: '#a855f7' };
 var graphIndex = null;   // whole-workspace view: names, degree, default seed
+var query = null;        // last graph query: {text, mode, hits: {id: hit}, list: [hit]}
+var QUERY_COLOR = '#22c55e';
 var hiddenTypes = {};
 var view = null;         // what is on the canvas now
 var currentTab = 'overview';
@@ -273,7 +341,7 @@ function buildIndex(d) {
   });
   var best = null;
   Object.keys(degree).forEach(function(id) { if (best === null || degree[id] > degree[best]) best = id; });
-  graphIndex = { byId: byId, degree: degree, defaultSeed: best };
+  graphIndex = { byId: byId, degree: degree, defaultSeed: best, nodes: d.nodes || [], edges: d.edges || [] };
   fillPicker('graph-seed', true);
   fillPicker('nb-memory-id', false);
   fillPicker('tr-seed', false);
@@ -367,8 +435,97 @@ function showResult(d, seedId, title) {
   var nodes = d.nodes || [], edges = d.edges || [];
   var parts = [title + ': ' + nodes.length + ' memories, ' + edges.length + ' links shown'];
   if (d.node_count) parts.push('workspace: ' + d.node_count + ' memories in the graph');
-  setStats(parts.join(' · '));
+  lastStats = parts.join(' · ');
+  setStats(lastStats);
   renderGraph(nodes, edges, seedId);
+  if (query) setQueryStats();
+}
+var lastStats = '';
+
+// ---- graph query ------------------------------------------------------
+
+// runQuery asks the workspace recall which memories the keywords pull in
+// and highlights them on the graph (or shows only them and their direct
+// links when "Matches + neighbours only" is on).
+function runQuery() {
+  var text = document.getElementById('gq-text').value.trim();
+  if (!text) { clearQuery(); return; }
+  var mode = document.getElementById('gq-mode').value;
+  var url = '/ui/api/graph/query?ws=' + encodeURIComponent(wsID) + '&q=' + encodeURIComponent(text) +
+    '&mode=' + mode + '&k=' + (document.getElementById('gq-k').value || 10);
+  setStats('Running query…');
+  fetch(url).then(function(r) { return r.json(); }).then(function(d) {
+    if (d.error) { setStats('Query: ' + d.error, true); return; }
+    var hits = {};
+    d.hits.forEach(function(h) { hits[h.memory_id] = h; });
+    query = { text: text, mode: d.mode, hits: hits, list: d.hits, degraded: d.degraded || [] };
+    if (document.getElementById('gq-expand').checked) renderExpanded();
+    else { draw(); setQueryStats(); }
+    if (view) { view.pinned = false; view.selected = null; }
+    showDetail(null);
+  }).catch(function() { setStats('Query failed.', true); });
+}
+
+function clearQuery() {
+  var wasExpanded = query && document.getElementById('gq-expand').checked;
+  query = null;
+  document.getElementById('gq-text').value = '';
+  if (wasExpanded) runCurrentTab();
+  else { draw(); showDetail(view ? view.selected : null); setStats(lastStats); }
+}
+
+// renderExpanded draws the matches plus every memory directly linked to
+// them, from the whole-workspace graph: what one hop of graph expansion
+// around the recall results would add.
+function renderExpanded() {
+  if (!graphIndex) return;
+  var keep = {};
+  Object.keys(query.hits).forEach(function(id) { keep[id] = true; });
+  graphIndex.edges.forEach(function(e) {
+    if (query.hits[e.source]) keep[e.target] = true;
+    if (query.hits[e.target]) keep[e.source] = true;
+  });
+  var nodes = graphIndex.nodes.filter(function(n) { return keep[n.id]; });
+  var edges = graphIndex.edges.filter(function(e) { return keep[e.source] && keep[e.target]; });
+  renderGraph(nodes, edges, null);
+  setQueryStats();
+}
+
+// fmtScore keeps tiny keyword (BM25) scores readable instead of 0.000.
+function fmtScore(s) { return Math.abs(s) >= 0.01 || s === 0 ? s.toFixed(3) : s.toPrecision(3); }
+
+function setQueryStats() {
+  var inView = query.list.filter(function(h) { return view && view.byId[h.memory_id]; }).length;
+  var msg = 'Query “' + query.text + '” (' + query.mode + '): ' + query.list.length + ' memories pulled in, ' +
+    inView + ' in this view';
+  if (query.degraded.length) msg += ' · degraded: ' + query.degraded.join(', ');
+  setStats(msg);
+}
+
+// showQueryResults lists the hits best first; clicking one focuses it, or
+// opens the graph around it when it is not in the current view.
+function showQueryResults(panel) {
+  var html = '<h4>Query results</h4><div class="text-muted" style="margin-bottom:0.4rem">“' + escapeHtml(query.text) +
+    '” · ' + escapeHtml(query.mode) + '</div>';
+  if (!query.list.length) {
+    panel.innerHTML = html + '<p class="text-muted">No memories matched. Try other keywords or the vector mode.</p>';
+    return;
+  }
+  html += '<ul>';
+  query.list.forEach(function(h) {
+    var here = view && view.byId[h.memory_id];
+    html += '<li data-hit="' + escapeHtml(h.memory_id) + '"><span class="gx-rank">' + h.rank + '</span><div><span class="gx-link">' +
+      escapeHtml(nameOf(h.memory_id)) + '</span><small>score ' + fmtScore(h.score) + (here ? '' : ' · not in this view') +
+      '</small><small>' + escapeHtml((h.text || '').slice(0, 140)) + '</small></div></li>';
+  });
+  panel.innerHTML = html + '</ul>';
+  panel.querySelectorAll('li[data-hit]').forEach(function(li) {
+    li.onclick = function() {
+      var id = li.getAttribute('data-hit');
+      if (view && view.byId[id]) { view.selected = id; view.pinned = true; showDetail(id); draw(); }
+      else focusMemory(id, 'overview');
+    };
+  });
 }
 
 // ---- rendering --------------------------------------------------------
@@ -493,14 +650,19 @@ function draw() {
   var canvas = document.getElementById('graph-canvas'), ctx = canvas.getContext('2d');
   ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
   ctx.clearRect(0, 0, view.w, view.h);
-  var focus = focusSet(), sans = cssVar('--sans', 'system-ui, sans-serif');
+  var focus = focusSet(), hits = query ? query.hits : null, sans = cssVar('--sans', 'system-ui, sans-serif');
   var textColor = cssVar('--text', '#e2e8f0'), pill = cssVar('--bg-card', '#1e293b');
 
   view.edges.forEach(function(e) {
     if (hiddenTypes[e.label]) return;
     var a = toScreen(view.pos[view.idx[e.source]]), b = toScreen(view.pos[view.idx[e.target]]);
-    var f = focusId(), lit = !focus || e.source === f || e.target === f;
-    ctx.globalAlpha = lit ? (focus ? 0.95 : 0.55) : 0.08;
+    // Hover/click focus wins; otherwise a query lights links between hits
+    // (and, faintly, links from a hit to a neighbour).
+    var f = focusId(), alpha;
+    if (focus) alpha = e.source === f || e.target === f ? 0.95 : 0.08;
+    else if (hits) alpha = hits[e.source] && hits[e.target] ? 0.95 : hits[e.source] || hits[e.target] ? 0.3 : 0.06;
+    else alpha = 0.55;
+    ctx.globalAlpha = alpha;
     ctx.strokeStyle = edgeColor(e.label);
     ctx.lineWidth = e.label === 'vector_neighbor' ? 1 : 1.8;
     ctx.setLineDash(e.label === 'vector_neighbor' ? [4, 4] : []);
@@ -523,15 +685,25 @@ function draw() {
   var labels = [];
   view.nodes.forEach(function(n, i) {
     var p = toScreen(view.pos[i]), r = radius(n.id) * Math.min(view.zoom, 1.4);
-    var dim = focus && !focus[n.id];
+    var hit = hits && hits[n.id];
+    var dim = focus ? !focus[n.id] : hits ? !hit : false;
     ctx.globalAlpha = dim ? 0.2 : 1;
     ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2 * Math.PI);
     ctx.fillStyle = nodeColor(n.type); ctx.fill();
     var mark = n.id === view.selected || n.id === view.hover;
-    ctx.lineWidth = mark ? 3 : 1.5;
-    ctx.strokeStyle = mark ? '#f59e0b' : 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = mark || hit ? 3 : 1.5;
+    ctx.strokeStyle = mark ? '#f59e0b' : hit ? QUERY_COLOR : 'rgba(255,255,255,0.85)';
     ctx.stroke();
-    if (!dim) labels.push({ n: n, p: p, r: r });
+    if (hit) {
+      // Rank badge: where this memory placed in the query's results.
+      var bx = p.x + r * 0.75, by = p.y - r * 0.75;
+      ctx.beginPath(); ctx.arc(bx, by, 8, 0, 2 * Math.PI);
+      ctx.fillStyle = QUERY_COLOR; ctx.fill();
+      ctx.fillStyle = '#052e16'; ctx.font = 'bold 10px ' + sans;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(hit.rank), bx, by + 0.5);
+    }
+    if (!dim) labels.push({ n: n, p: p, r: r, hit: hit });
   });
   ctx.globalAlpha = 1;
 
@@ -539,10 +711,9 @@ function draw() {
   // that would overlap one already placed is skipped unless "All names" is
   // on, so names never pile on top of each other. O(labels^2).
   var fid = focusId() || view.selected;
+  function prio(l) { return l.n.id === fid ? 3 : focus && focus[l.n.id] ? 2 : l.hit ? 1 : 0; }
   labels.sort(function(a, b) {
-    var fa = a.n.id === fid ? 2 : focus && focus[a.n.id] ? 1 : 0;
-    var fb = b.n.id === fid ? 2 : focus && focus[b.n.id] ? 1 : 0;
-    return fb - fa || view.degree[b.n.id] - view.degree[a.n.id];
+    return prio(b) - prio(a) || (a.hit && b.hit ? a.hit.rank - b.hit.rank : 0) || view.degree[b.n.id] - view.degree[a.n.id];
   });
   ctx.font = '12px ' + sans;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -666,11 +837,15 @@ function renderLegend() {
 function showDetail(id) {
   var panel = document.getElementById('graph-detail');
   if (!id || !view || !view.byId[id]) {
-    panel.innerHTML = '<p class="text-muted">Click a memory to see its links.</p>';
+    if (query) showQueryResults(panel);
+    else panel.innerHTML = '<p class="text-muted">Click a memory to see its links.</p>';
     return;
   }
   var links = view.edges.filter(function(e) { return e.source === id || e.target === id; });
-  var html = '<h4>' + escapeHtml(view.byId[id].label) + '</h4>' +
+  var html = (query ? '<a href="#" data-back="1" style="font-size:0.8rem">← Query results</a>' : '') +
+    '<h4>' + escapeHtml(view.byId[id].label) + '</h4>' +
+    (query && query.hits[id] ? '<div style="color:' + QUERY_COLOR + ';font-size:0.8rem">Query hit #' + query.hits[id].rank +
+      ' · score ' + fmtScore(query.hits[id].score) + '</div>' : '') +
     '<div class="text-muted" style="font-family:var(--mono);font-size:0.75rem;word-break:break-all">' + escapeHtml(id) + '</div>' +
     '<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin:0.6rem 0">' +
     '<a class="btn btn-sm btn-primary" href="' + memoryURL(id) + '">Open</a>' +
@@ -689,6 +864,8 @@ function showDetail(id) {
   panel.querySelectorAll('button[data-go]').forEach(function(b) {
     b.onclick = function() { focusMemory(id, b.getAttribute('data-go')); };
   });
+  var back = panel.querySelector('a[data-back]');
+  if (back) back.onclick = function(ev) { ev.preventDefault(); view.selected = null; view.pinned = false; showDetail(null); draw(); };
 }
 
 function renderA11y() {
@@ -706,6 +883,13 @@ function renderA11y() {
   document.getElementById(t).addEventListener('change', runCurrentTab);
 });
 document.getElementById('graph-labels').addEventListener('change', draw);
+['gq-mode', 'gq-k'].forEach(function(id) {
+  document.getElementById(id).addEventListener('change', function() { if (query) runQuery(); });
+});
+document.getElementById('gq-expand').addEventListener('change', function() {
+  if (!query) return;
+  if (this.checked) renderExpanded(); else runCurrentTab();
+});
 window.onresize = function() { if (view) { sizeCanvas(); draw(); } };
 new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
