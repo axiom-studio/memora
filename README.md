@@ -88,8 +88,8 @@ docker compose up -d
 # Start federation (SQLite) in one command: generates the keys in
 # deploy/federation/.env, starts the nodes, peers them with each other and
 # prints the console URLs (http://127.0.0.1:7771/ui/ .. 7773; log in with
-# that node's MEMORA_NODEn_API_KEY). Set MEMORA_BIND_ADDR=0.0.0.0 in the
-# .env to reach the nodes from other machines.
+# that node's MEMORA_NODEn_API_KEY). Add --lan to also reach the nodes
+# from other machines (plain HTTP, trusted networks only).
 ./deploy/federation/up.sh
 
 # Start federation-prod (Postgres) — needs secrets first, see deploy/federation-prod/README.md:

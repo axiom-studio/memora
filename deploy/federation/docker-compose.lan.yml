@@ -1,0 +1,17 @@
+# Opt-in override: publish the federation demo on every interface so other
+# machines on the LAN can reach the nodes and consoles. The base file stays
+# loopback-only (#6032). Use it through `./deploy/federation/up.sh --lan`, or:
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+# The nodes serve plain HTTP, so API keys and console sessions cross the LAN
+# in cleartext. Use it on trusted networks only. `!override` replaces the
+# base ports instead of appending them (Docker Compose 2.24 or later).
+services:
+  memora-node1:
+    ports: !override
+      - "0.0.0.0:7771:7777"
+  memora-node2:
+    ports: !override
+      - "0.0.0.0:7772:7777"
+  memora-node3:
+    ports: !override
+      - "0.0.0.0:7773:7777"

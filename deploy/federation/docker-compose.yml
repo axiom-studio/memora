@@ -1,14 +1,15 @@
 # Federation demo stack. Quick start: ./deploy/federation/up.sh (creates .env,
 # starts the nodes, registers the peer keys, prints the console URLs).
-# Published on loopback unless MEMORA_BIND_ADDR says otherwise, and each
-# node's API key is required, never defaulted (#6032).
+# Published on loopback only (`up.sh --lan` adds docker-compose.lan.yml to
+# expose the nodes on the LAN), and each node's API key is required, never
+# defaulted (#6032).
 services:
   memora-node1:
     build:
       context: ../..
       dockerfile: Dockerfile
     ports:
-      - "${MEMORA_BIND_ADDR:-127.0.0.1}:7771:7777"
+      - "127.0.0.1:7771:7777"
     environment:
       MEMORA_CONFIG: /etc/memora/config.toml
       MEMORA_MCP_ENABLE: "true"
@@ -31,7 +32,7 @@ services:
       context: ../..
       dockerfile: Dockerfile
     ports:
-      - "${MEMORA_BIND_ADDR:-127.0.0.1}:7772:7777"
+      - "127.0.0.1:7772:7777"
     environment:
       MEMORA_CONFIG: /etc/memora/config.toml
       MEMORA_MCP_ENABLE: "true"
@@ -54,7 +55,7 @@ services:
       context: ../..
       dockerfile: Dockerfile
     ports:
-      - "${MEMORA_BIND_ADDR:-127.0.0.1}:7773:7777"
+      - "127.0.0.1:7773:7777"
     environment:
       MEMORA_CONFIG: /etc/memora/config.toml
       MEMORA_MCP_ENABLE: "true"

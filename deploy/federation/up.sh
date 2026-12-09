@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One command to run the 3-node federation demo on a desktop:
-#   ./deploy/federation/up.sh
+#   ./deploy/federation/up.sh          # nodes on 127.0.0.1 only
+#   ./deploy/federation/up.sh --lan    # also reachable from the LAN (plain HTTP)
 #
 # 1. Creates .env from .env.example on first run and fills every empty
 #    secret with a random value (existing values are never changed).
@@ -12,6 +13,17 @@
 #
 # Safe to re-run: the peer registration is an upsert.
 set -euo pipefail
+
+compose=(docker compose -f docker-compose.yml)
+exposure="this machine only"
+case "${1:-}" in
+"") ;;
+--lan)
+    compose+=(-f docker-compose.lan.yml)
+    exposure="this machine and the LAN (plain HTTP; use this machine's IP)"
+    ;;
+*) echo "usage: $0 [--lan]" >&2; exit 2 ;;
+esac
 
 cd "$(dirname "$0")"
 command -v docker >/dev/null || { echo "up.sh: docker is required" >&2; exit 1; }
@@ -44,7 +56,7 @@ set -a
 . ./.env
 set +a
 
-docker compose up -d --build --wait
+"${compose[@]}" up -d --build --wait
 
 # Node IDs and compose-network URLs, matching node*.toml.
 node_id() { echo "1d0e5a01-6c1b-4a7e-9f20-00000000000$1"; }
@@ -65,16 +77,15 @@ for i in 1 2 3; do
     done
 done
 
-host="${MEMORA_BIND_ADDR:-127.0.0.1}"
-[[ $host == "0.0.0.0" ]] && host="localhost"
 cat <<EOF
 
 Federation demo is up; every node peers with the other two.
+Reachable from: $exposure
 
-  Console          Log in with (from deploy/federation/.env)
-  http://$host:7771/ui/   MEMORA_NODE1_API_KEY
-  http://$host:7772/ui/   MEMORA_NODE2_API_KEY
-  http://$host:7773/ui/   MEMORA_NODE3_API_KEY
+  Console                      Log in with (from deploy/federation/.env)
+  http://127.0.0.1:7771/ui/    MEMORA_NODE1_API_KEY
+  http://127.0.0.1:7772/ui/    MEMORA_NODE2_API_KEY
+  http://127.0.0.1:7773/ui/    MEMORA_NODE3_API_KEY
 
 Show a node's console key:   grep NODE1_API_KEY deploy/federation/.env
 Each console's Federation page lists that node's peers.
