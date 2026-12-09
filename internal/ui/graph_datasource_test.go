@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -188,6 +189,174 @@ func TestGraphQuery_RejectsBadInput(t *testing.T) {
 	} {
 		if code, out := queryGraph(t, h, params); code != 400 || out["error"] == nil {
 			t.Errorf("%s: got %d %v, want 400 with an error", name, code, out)
+		}
+	}
+}
+
+// Boolean graph queries keep only the memories whose content satisfies the
+// expression, and every hit carries its strength for the colour scale
+// (#5707).
+func TestGraphQuery_BooleanExpressionsFilterMemories(t *testing.T) {
+	ds, svc := realDataSource(t)
+	ctx := context.Background()
+	ws := &types.Workspace{Name: "boolean"}
+	if err := svc.Metadata.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	names := map[string]string{}
+	for name, content := range map[string]string{
+		"keySecret": "the peer key and the shared secret rotate together; peer key peer key",
+		"keyOnly":   "a peer key on its own",
+		"secret":    "a shared secret on its own",
+		"testKey":   "peer key used in test data only",
+	} {
+		m, err := ds.ImprintMemory(ctx, ws.ID, api.ImprintRequest{Content: content})
+		if err != nil {
+			t.Fatalf("ImprintMemory %s: %v", name, err)
+		}
+		names[m.ID] = name
+	}
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+
+	run := func(q, match string) ([]string, []map[string]any) {
+		t.Helper()
+		code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {q}, "mode": {"keyword"}, "match": {match}})
+		if code != 200 {
+			t.Fatalf("%q: status %d: %v", q, code, out)
+		}
+		var got []string
+		var hits []map[string]any
+		for _, x := range out["hits"].([]any) {
+			hit := x.(map[string]any)
+			got = append(got, names[hit["memory_id"].(string)])
+			hits = append(hits, hit)
+		}
+		return got, hits
+	}
+	set := func(xs []string) map[string]bool {
+		m := map[string]bool{}
+		for _, x := range xs {
+			m[x] = true
+		}
+		return m
+	}
+
+	for _, tc := range []struct {
+		q, match string
+		want     []string
+	}{
+		{"key AND secret", "any", []string{"keySecret"}},
+		{`"peer key" NOT "test data"`, "any", []string{"keySecret", "keyOnly"}},
+		{"secret OR (key -peer)", "any", []string{"keySecret", "secret"}},
+		{"key secret", "all", []string{"keySecret"}},
+	} {
+		got, _ := run(tc.q, tc.match)
+		if !reflect.DeepEqual(set(got), set(tc.want)) || len(got) != len(tc.want) {
+			t.Errorf("%q (match=%s) = %v, want %v", tc.q, tc.match, got, tc.want)
+		}
+	}
+
+	// A plain query keeps the ranked any-word recall: every memory with
+	// "key" or "secret" comes back, best first, spread over the colour
+	// scale from the best (1) to the weakest (0).
+	got, hits := run("key secret", "any")
+	if len(got) != 4 {
+		t.Fatalf("plain query = %v, want all four memories", got)
+	}
+	prev := 2.0
+	for i, hit := range hits {
+		s := hit["strength"].(float64)
+		if i == 0 && s != 1 {
+			t.Errorf("best hit strength = %v, want 1", s)
+		}
+		if s < 0 || s > 1 || s > prev {
+			t.Errorf("hit %d strength %v is outside 0..1 or above the hit before it (%v)", i, s, prev)
+		}
+		prev = s
+	}
+	if s := hits[len(hits)-1]["strength"].(float64); s != 0 {
+		t.Errorf("weakest hit strength = %v, want 0", s)
+	}
+}
+
+func TestGraphQuery_BooleanTopKAndBadExpressions(t *testing.T) {
+	ds, svc := realDataSource(t)
+	ctx := context.Background()
+	ws := &types.Workspace{Name: "boolean-k"}
+	if err := svc.Metadata.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := ds.ImprintMemory(ctx, ws.ID, api.ImprintRequest{Content: "peer key note " + strings.Repeat("peer ", i)}); err != nil {
+			t.Fatalf("ImprintMemory: %v", err)
+		}
+	}
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+
+	code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {"peer AND key"}, "mode": {"keyword"}, "k": {"2"}})
+	if code != 200 || len(out["hits"].([]any)) != 2 || out["boolean"] != true {
+		t.Errorf("top 2 of a boolean query: got %d %v", code, out)
+	}
+	for _, q := range []string{"NOT peer", "(peer", "peer AND"} {
+		if code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {q}}); code != 400 || out["error"] == nil {
+			t.Errorf("%q: got %d %v, want 400 with an error", q, code, out)
+		}
+	}
+}
+
+// A boolean query must see a memory's whole content, not recall's default
+// 64 KiB excerpt: on a prefix, a term past the cut is missed and a NOT on
+// it wrongly passes (#5707 QA). "big" puts its words past 64 KiB; "huge"
+// past recall's 1 MiB content maximum, so it is checked on a reload.
+func TestGraphQuery_BooleanSeesTheWholeMemory(t *testing.T) {
+	ds, svc := realDataSource(t)
+	ctx := context.Background()
+	ws := &types.Workspace{Name: "boolean-big"}
+	if err := svc.Metadata.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	filler := strings.Repeat("memora filler text line\n", 3000) // ~72 KiB
+	names := map[string]string{}
+	for name, content := range map[string]string{
+		"big":   filler + "the agentregistry is asymmetrical\n",
+		"huge":  strings.Repeat(filler, 16) + "the agentregistry is asymmetrical\n", // ~1.15 MiB
+		"small": "memora agentregistry note",
+	} {
+		m, err := ds.ImprintMemory(ctx, ws.ID, api.ImprintRequest{Content: content})
+		if err != nil {
+			t.Fatalf("ImprintMemory %s: %v", name, err)
+		}
+		names[m.ID] = name
+	}
+	h := mustHandler(t)
+	h.SetDataSource(ds)
+
+	for _, tc := range []struct {
+		q, match string
+		want     []string
+	}{
+		{"agentregistry", "all", []string{"big", "huge", "small"}},
+		{`"agentregistry is asymmetrical"`, "any", []string{"big", "huge"}},
+		{"memora AND agentregistry", "any", []string{"big", "huge", "small"}},
+		{"memora NOT asymmetrical", "any", []string{"small"}},
+		{"memora -asymmetrical", "any", []string{"small"}},
+	} {
+		code, out := queryGraph(t, h, url.Values{"ws": {ws.ID}, "q": {tc.q}, "mode": {"keyword"}, "match": {tc.match}, "k": {"50"}})
+		if code != 200 {
+			t.Fatalf("%q: status %d: %v", tc.q, code, out)
+		}
+		got := map[string]bool{}
+		for _, x := range out["hits"].([]any) {
+			got[names[x.(map[string]any)["memory_id"].(string)]] = true
+		}
+		want := map[string]bool{}
+		for _, n := range tc.want {
+			want[n] = true
+		}
+		if !reflect.DeepEqual(got, want) || out["unevaluated"] != float64(0) {
+			t.Errorf("%q (match=%s) = %v (unevaluated %v), want %v", tc.q, tc.match, got, out["unevaluated"], tc.want)
 		}
 	}
 }
