@@ -141,7 +141,7 @@ func (p *boolParser) parseAnd() (boolNode, error) {
 		return boolNode{}, err
 	}
 	node := boolNode{op: "and", children: []boolNode{left}}
-	for t := p.peek(); t != nil && t.kind != ")" && !(t.kind == "op" && t.text == "OR"); t = p.peek() {
+	for t := p.peek(); t != nil && t.kind != ")" && (t.kind != "op" || t.text != "OR"); t = p.peek() {
 		if t.kind == "op" && t.text == "AND" {
 			p.pos++
 		}
