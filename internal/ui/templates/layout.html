@@ -119,10 +119,9 @@
   });
 
   (function(){
+    // Light unless the user picked dark; the OS colour scheme is ignored.
     function getEffective() {
-      var s = localStorage.getItem('memora-theme');
-      if (s === 'light' || s === 'dark') return s;
-      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      return localStorage.getItem('memora-theme') === 'dark' ? 'dark' : 'light';
     }
     function updateUI() {
       var t = getEffective();
@@ -150,9 +149,6 @@
       updateUI();
     };
     updateUI();
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function() {
-      if (!localStorage.getItem('memora-theme')) updateUI();
-    });
   })();
 
   document.addEventListener('keydown', function(e) {

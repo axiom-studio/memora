@@ -38,25 +38,6 @@
   --shadow: 0 1px 3px rgba(0,0,0,0.3);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) {
-    --bg: #0d1117;
-    --bg-card: #161b22;
-    --bg-secondary: #21262d;
-    --bg-nav: #010409;
-    --bg-nav-hover: #161b22;
-    --text: #e6edf3;
-    --text-muted: #8b949e;
-    --text-nav: #8b949e;
-    --text-nav-active: #e6edf3;
-    --border: #30363d;
-    --accent: #58a6ff;
-    --accent-hover: #79b8ff;
-    --success-bg: #0f5132;
-    --shadow: 0 1px 3px rgba(0,0,0,0.3);
-  }
-}
-
 *, *::before, *::after { box-sizing: border-box; }
 
 html { font-size: 14px; }
@@ -237,9 +218,6 @@ tr:hover td { background: var(--bg); }
 .btn-danger-fill { background: var(--danger); color: #fff; border-color: var(--danger); }
 .btn-danger-fill:hover { background: #bb2d3b; border-color: #bb2d3b; }
 [data-theme="dark"] .btn-danger:hover { background: #842029; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .btn-danger:hover { background: #842029; }
-}
 .btn-sm {
   padding: 0.25rem 0.6rem;
   font-size: 0.8rem;
@@ -263,11 +241,6 @@ tr:hover td { background: var(--bg); }
 [data-theme="dark"] .badge-ok { background: #0f5132; color: #d1e7dd; }
 [data-theme="dark"] .badge-warn { background: #664d03; color: #fff3cd; }
 [data-theme="dark"] .badge-err { background: #842029; color: #f8d7da; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .badge-ok { background: #0f5132; color: #d1e7dd; }
-  :root:not([data-theme]) .badge-warn { background: #664d03; color: #fff3cd; }
-  :root:not([data-theme]) .badge-err { background: #842029; color: #f8d7da; }
-}
 
 /* Forms */
 input, select, textarea {
@@ -404,9 +377,6 @@ form[hx-post] button[type="submit"]:disabled {
   border-radius: var(--radius); padding: 0.5rem 0.75rem; font-size: 0.85rem;
 }
 [data-theme="dark"] .form-error { background: #842029; color: #f8d7da; border-color: #842029; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .form-error { background: #842029; color: #f8d7da; border-color: #842029; }
-}
 
 .form-help { color: var(--text-muted); font-size: 0.8rem; margin: -0.25rem 0 0.5rem; }
 

@@ -167,6 +167,43 @@ func TestLayoutHTMLStructure(t *testing.T) {
 	}
 }
 
+// With no saved choice the console renders light whatever the OS colour
+// scheme is; dark comes only from the toggle's saved data-theme="dark".
+func TestTheme_DefaultsToLightIgnoringOSPreference(t *testing.T) {
+	h, err := NewHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	get := func(path string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: want 200, got %d", path, w.Code)
+		}
+		return w.Body.String()
+	}
+	layout, css := get("/ui/"), get("/ui/static/css/style.css")
+
+	for name, body := range map[string]string{"layout": layout, "style.css": css} {
+		if strings.Contains(body, "prefers-color-scheme") {
+			t.Errorf("%s still follows the OS colour scheme", name)
+		}
+	}
+	if !strings.Contains(layout, `localStorage.getItem('memora-theme') === 'dark' ? 'dark' : 'light'`) {
+		t.Error("layout's effective theme does not fall back to light")
+	}
+	if !strings.Contains(css, ":root, [data-theme=\"light\"] {\n  --bg: #fafafa;") {
+		t.Error("style.css: bare :root no longer carries the light palette")
+	}
+	if !strings.Contains(css, `[data-theme="dark"] {`) {
+		t.Error("style.css: dark palette for the toggle is missing")
+	}
+}
+
 func TestNavActiveState(t *testing.T) {
 	h, err := NewHandler()
 	if err != nil {
